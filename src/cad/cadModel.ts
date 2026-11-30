@@ -1,4 +1,5 @@
 import * as THREE from 'three'
+import { CHUNK_FORMATS, isChunkFormat } from './cellDecode'
 import { CellDecodePool } from './cellDecodePool'
 import { beginFrame, isCellVisible } from './cullingHooks'
 import { Hierarchy, type TierRange } from './hierarchy'
@@ -192,7 +193,7 @@ export class CadModel {
   private readonly urls: Record<GeometryTier, string | null>
   private readonly tierRatio: Record<GeometryTier, number>
   private readonly sink: CellSink
-  private readonly decoder = new CellDecodePool()
+  private readonly decoder: CellDecodePool
   private readonly states = new Map<number, CellState>()
   private readonly heap = new MaxHeap()
   private readonly scratchBox = new THREE.Box3()
@@ -223,6 +224,9 @@ export class CadModel {
     this.hierarchy = hierarchy
     this.settings = settings
     this.stats = stats
+    const format = metadata.geometry.format
+    if (!isChunkFormat(format)) throw new Error(`Unsupported geometry format: ${format}`)
+    this.decoder = new CellDecodePool(CHUNK_FORMATS[format].deflated)
     const zone = (name: string) => metadata.bufferZones?.find((z) => z.name === name)
     this.urls = {
       raw: `${baseUrl}/${metadata.geometry.url}`,
@@ -552,8 +556,11 @@ export const loadCadModel = async (
   if (!res.ok)
     throw new Error(`CAD dataset not found: ${baseUrl}/metadata.json (HTTP ${res.status})`)
   const metadata = (await res.json()) as CadMetadata
-  if (metadata.geometry?.format !== 'cell-chunks-v2.2-quantized') {
-    throw new Error(`Unsupported geometry format: ${metadata.geometry?.format}`)
+  // Every tier must share one format: the decoder is told once whether chunks are deflated.
+  const formats = [metadata.geometry?.format, ...(metadata.bufferZones ?? []).map((z) => z.format)]
+  for (const format of formats) {
+    if (format !== metadata.geometry?.format || !isChunkFormat(format))
+      throw new Error(`Unsupported geometry format: ${format}`)
   }
 
   const expected = metadata.hierarchy.recordSize

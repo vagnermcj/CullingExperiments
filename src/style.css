@@ -67,7 +67,7 @@ body {
 .leva-host {
   position: absolute;
   inset: 1.25rem auto auto 1.25rem;
-  width: 280px;
+  width: 360px;
   max-width: calc(100% - 2.5rem);
   max-height: calc(100% - 2.5rem);
   z-index: 10001;

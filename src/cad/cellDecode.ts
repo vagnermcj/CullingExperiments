@@ -66,6 +66,43 @@ export const decodeCell = (buf: ArrayBuffer): DecodedCell => {
   }
 }
 
+/** Geometry formats the decoder reads, by `metadata.geometry.format`. */
+export const CHUNK_FORMATS = {
+  'cell-chunks-v2.2-quantized': { deflated: false },
+  'cell-chunks-v2.3-quantized-deflate': { deflated: true },
+} as const
+
+export type ChunkFormat = keyof typeof CHUNK_FORMATS
+
+export const isChunkFormat = (format: string | undefined): format is ChunkFormat =>
+  format !== undefined && Object.hasOwn(CHUNK_FORMATS, format)
+
+/**
+ * cell-chunks-v2.3-quantized-deflate: a v2.2 chunk deflated whole, behind its inflated size.
+ *
+ *   [inflated size u32][raw deflate stream (no zlib header) of the v2.2 chunk]
+ *
+ * The hierarchy's offsets and sizes are the compressed ones. Inflated with the native
+ * DecompressionStream, so no JS inflate library is needed.
+ */
+export const inflateChunk = async (buf: ArrayBuffer): Promise<ArrayBuffer> => {
+  const size = new DataView(buf).getUint32(0, true)
+  const stream = new Blob([new Uint8Array(buf, 4)])
+    .stream()
+    .pipeThrough(new DecompressionStream('deflate-raw'))
+  const out = await new Response(stream).arrayBuffer()
+  if (out.byteLength !== size)
+    throw new Error(`deflated cell chunk: expected ${size} bytes, got ${out.byteLength}`)
+  return out
+}
+
+/** Inflates the chunk when the format is deflated, then decodes it. Waits for the meshopt decoder. */
+export const decodeChunk = async (buf: ArrayBuffer, deflated: boolean): Promise<DecodedCell> => {
+  const raw = deflated ? await inflateChunk(buf) : buf
+  await MeshoptDecoder.ready
+  return decodeCell(raw)
+}
+
 export const cellTransferList = (cell: DecodedCell): ArrayBuffer[] => [
   cell.positions.buffer as ArrayBuffer,
   cell.normals.buffer as ArrayBuffer,

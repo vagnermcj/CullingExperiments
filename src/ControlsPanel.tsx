@@ -38,6 +38,10 @@ const count = (n: number) =>
 
 const PANEL_REFRESH_MS = 250
 
+// The value column takes a share of the panel instead of Leva's fixed 160px, so the readouts get
+// the extra width of `.leva-host` (and shrink with it on narrow screens). Labels keep the rest.
+const LEVA_THEME = { sizes: { controlWidth: '66%' } }
+
 const TABS = ['Top View', 'CAD', 'Culling', 'Perf', 'Stats'] as const
 type Tab = (typeof TABS)[number]
 
@@ -265,6 +269,7 @@ const StatsTab = ({ perfRef, cadStats }: Pick<ControlsPanelProps, 'perfRef' | 'c
     () => ({
       'Main view': folder({
         drawCalls: readout(),
+        issuedDraws: readout(),
         triangles: readout(),
         culled: readout(),
         occluded: readout(),
@@ -275,6 +280,7 @@ const StatsTab = ({ perfRef, cadStats }: Pick<ControlsPanelProps, 'perfRef' | 'c
         selected: readout(),
         drawnByTier: readout(),
         resident: readout(),
+        residentMemory: readout(),
         loads: readout(),
         visited: readout(),
       }),
@@ -288,17 +294,21 @@ const StatsTab = ({ perfRef, cadStats }: Pick<ControlsPanelProps, 'perfRef' | 'c
       const c = cadStats
       const culled = Math.max(0, p.selectedDraws - p.drawCalls)
       setStats({
-        drawCalls: `${int(p.drawCalls)} visible / ${int(p.issuedDraws)} issued`,
+        // Each value has to fit the value column on one line (about 28 characters): Leva shows a
+        // readout as a single-line input and clips the rest.
+        drawCalls: `${int(p.drawCalls)} visible`,
+        issuedDraws: int(p.issuedDraws),
         triangles: count(p.triangles),
-        culled: `${int(culled)} of ${int(p.selectedDraws)} selected (${
+        culled: `${int(culled)} of ${int(p.selectedDraws)} (${
           p.selectedDraws > 0 ? ((culled / p.selectedDraws) * 100).toFixed(0) : '0'
         }%)`,
         occluded: `${int(p.occludedDraws)} by Hi-Z`,
         cullPass: p.cullGpuMs > 0 ? `${p.cullGpuMs.toFixed(3)} ms GPU` : 'n/a',
         dataset: `${count(c.datasetCells)} cells · ${count(c.datasetTriangles)} tris`,
         selected: `${int(c.selectedCells)} cells · ${count(c.selectedTriangles)} tris`,
-        drawnByTier: `${int(c.cellsRaw)} raw · ${int(c.cellsLod1)} lod1 · ${int(c.cellsLod2)} lod2`,
-        resident: `${int(c.residentCells)} cells · ${count(c.residentTriangles)} tris · ${mb(c.residentBytes)}`,
+        drawnByTier: `${count(c.cellsRaw)} raw · ${count(c.cellsLod1)} l1 · ${count(c.cellsLod2)} l2`,
+        resident: `${int(c.residentCells)} cells · ${count(c.residentTriangles)} tris`,
+        residentMemory: mb(c.residentBytes),
         loads: `${int(c.pendingLoads)} pending · ${int(c.failedLoads)} failed`,
         visited: int(c.visitedCells),
       })
@@ -364,7 +374,7 @@ export const ControlsPanel = ({
       )}
       {tab === 'Perf' && <PerfTab perfRef={perfRef} />}
       {tab === 'Stats' && <StatsTab perfRef={perfRef} cadStats={cadStats} />}
-      <Leva fill flat hidden={collapsed} titleBar={false} hideCopyButton />
+      <Leva fill flat hidden={collapsed} titleBar={false} hideCopyButton theme={LEVA_THEME} />
     </div>
   )
 }

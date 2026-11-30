@@ -1,4 +1,4 @@
-import { MeshoptDecoder, decodeCell } from './cellDecode'
+import { decodeChunk } from './cellDecode'
 import DecodeWorker from './cellDecode.worker?worker'
 import type { DecodedCell } from './types'
 
@@ -13,8 +13,14 @@ export class CellDecodePool {
   private workers: { worker: Worker; busy: number }[] = []
   private pending = new Map<number, Pending>()
   private nextId = 1
+  /** Whether chunks are deflated (v2.3) and must be inflated before decoding. */
+  private readonly deflated: boolean
 
-  constructor(size = Math.max(1, Math.min(2, (navigator.hardwareConcurrency || 4) - 1))) {
+  constructor(
+    deflated: boolean,
+    size = Math.max(1, Math.min(2, (navigator.hardwareConcurrency || 4) - 1)),
+  ) {
+    this.deflated = deflated
     try {
       for (let i = 0; i < size; i++) {
         const worker = new DecodeWorker()
@@ -30,7 +36,7 @@ export class CellDecodePool {
 
   /** `buf` is transferred to the worker; the caller must not use it afterwards. */
   decode(buf: ArrayBuffer): Promise<DecodedCell> {
-    if (this.workers.length === 0) return MeshoptDecoder.ready.then(() => decodeCell(buf))
+    if (this.workers.length === 0) return decodeChunk(buf, this.deflated)
     let slot = 0
     for (let i = 1; i < this.workers.length; i++)
       if (this.workers[i].busy < this.workers[slot].busy) slot = i
@@ -38,7 +44,7 @@ export class CellDecodePool {
     this.workers[slot].busy++
     return new Promise<DecodedCell>((resolve, reject) => {
       this.pending.set(id, { resolve, reject, slot })
-      this.workers[slot].worker.postMessage({ id, buf }, [buf])
+      this.workers[slot].worker.postMessage({ id, buf, deflated: this.deflated }, [buf])
     })
   }
 

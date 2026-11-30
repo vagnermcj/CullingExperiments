@@ -80,7 +80,8 @@ body.bench-active .leva-host {
   display: flex;
   flex-direction: column;
   gap: 0.5rem;
-  width: 15rem;
+  width: 17rem;
+  max-width: calc(100% - 2.5rem);
   padding: 0.8rem 0.9rem;
 }
 
@@ -89,6 +90,14 @@ body.bench-active .leva-host {
   align-items: center;
   justify-content: space-between;
   gap: 0.6rem;
+}
+
+/* Let the dropdown shrink to the space left by its label instead of sizing to its longest option. */
+.bench-launcher label select {
+  flex: 1 1 0;
+  min-width: 0;
+  max-width: 100%;
+  text-overflow: ellipsis;
 }
 
 .bench-launcher label.check {

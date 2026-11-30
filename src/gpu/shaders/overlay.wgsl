@@ -40,12 +40,17 @@ struct BoxParams {
 }
 
 @group(1) @binding(0) var<storage, read> boxes: array<vec4f>;    // slot * 2 = min.xyz, slot * 2 + 1 = max.xyz
-@group(1) @binding(1) var<storage, read> selected: array<u32>;
-@group(1) @binding(2) var<storage, read> args: array<u32>;       // 5 u32 per slot; [1] = instanceCount set by the cull pass
-@group(1) @binding(3) var<uniform> boxParams: BoxParams;
+@group(1) @binding(1) var<storage, read> status: array<u32>;     // STATUS_* written by the cull shader
+@group(1) @binding(2) var<uniform> boxParams: BoxParams;
 
 const BOX_MODE_DRAWN = 1u;
 const BOX_MODE_SELECTED = 2u;
+
+// Same values as in cull.wgsl.
+const STATUS_EMPTY = 0u;
+const STATUS_UNSELECTED = 1u;
+const STATUS_CULLED = 2u;
+const STATUS_DRAWN = 3u;
 
 struct BoxOut {
   @builtin(position) clip: vec4f,
@@ -58,14 +63,12 @@ fn boxVs(@builtin(vertex_index) vertex: u32, @builtin(instance_index) slot: u32)
   var edges = array<u32, 24>(0u, 1u, 1u, 3u, 3u, 2u, 2u, 0u, 4u, 5u, 5u, 7u, 7u, 6u, 6u, 4u, 0u, 4u, 1u, 5u, 3u, 7u, 2u, 6u);
   var out: BoxOut;
 
-  let resident = args[slot * 5u] > 0u;
-  let isSelected = selected[slot] != 0u;
-  let drawn = args[slot * 5u + 1u] != 0u;
-  var show = resident;
+  let state = status[slot];
+  var show = state != STATUS_EMPTY;
   if (boxParams.mode == BOX_MODE_DRAWN) {
-    show = resident && isSelected && drawn;
+    show = state == STATUS_DRAWN;
   } else if (boxParams.mode == BOX_MODE_SELECTED) {
-    show = resident && isSelected;
+    show = state >= STATUS_CULLED;
   }
   if (!show) {
     // Behind the near plane: the line is clipped away.
@@ -80,7 +83,12 @@ fn boxVs(@builtin(vertex_index) vertex: u32, @builtin(instance_index) slot: u32)
   let position = select(lo, hi, vec3<bool>((corner & 1u) != 0u, (corner & 2u) != 0u, (corner & 4u) != 0u));
   out.clip = frame.viewProj * vec4f(position, 1.0);
   // Green: drawn. Red: selected but culled. Grey: resident, not selected by the HLOD.
-  out.color = select(select(vec3f(1.0, 0.25, 0.2), vec3f(0.2, 1.0, 0.4), drawn), vec3f(0.55, 0.55, 0.6), !isSelected);
+  out.color = vec3f(0.55, 0.55, 0.6);
+  if (state == STATUS_CULLED) {
+    out.color = vec3f(1.0, 0.25, 0.2);
+  } else if (state == STATUS_DRAWN) {
+    out.color = vec3f(0.2, 1.0, 0.4);
+  }
   return out;
 }
 

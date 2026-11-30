@@ -9,12 +9,8 @@ import { createControls } from './controls'
 import { ControlsPanel } from './ControlsPanel'
 import { PerformanceMonitor } from './performance'
 import { GpuRenderer, type BoxView } from './gpu/renderer'
-import {
-  createDefaultSettings,
-  createEmptyStats,
-  loadCadModel,
-  type CadModel,
-} from './cad/cadModel'
+import { createDefaultSettings, createEmptyStats, loadCadModel } from './cad/cadModel'
+import { activeScene, WallTestScene, type SceneModel } from './cad/testScene'
 import { cullingConfig, usesFrustum, usesOcclusion } from './cad/cullingHooks'
 import { BenchmarkRunner } from './benchmark/benchmarkRunner'
 import { BenchmarkUI } from './benchmark/BenchmarkUI'
@@ -77,24 +73,34 @@ const perf = new PerformanceMonitor(gpu)
 
 const cadSettings = createDefaultSettings()
 const cadStats = createEmptyStats()
-let cad: CadModel | null = null
+let cad: SceneModel | null = null
 
 const MB = 2 ** 20
-loadCadModel(CAD_URL, cadSettings, cadStats, gpu.store, ({ phase, loaded, total }) => {
-  if (phase === 'metadata') showStatus('Loading CAD metadata…')
-  else if (phase === 'hierarchy')
-    showStatus(`Loading hierarchy… ${(loaded / MB).toFixed(0)} / ${(total / MB).toFixed(0)} MB`)
-})
-  .then((model) => {
-    cad = model
-    const longest = frameModel(cameras, model.coreBounds)
-    controls.movementSpeed = longest / 10
-    showStatus('')
+if (activeScene === 'wall') {
+  // Synthetic occlusion test scene (?scene=wall): no dataset, no streaming.
+  const scene = new WallTestScene(gpu.store, cadStats)
+  cad = scene
+  const longest = frameModel(cameras, scene.coreBounds)
+  scene.placeCamera(camera)
+  controls.movementSpeed = longest / 10
+  showStatus('')
+} else {
+  loadCadModel(CAD_URL, cadSettings, cadStats, gpu.store, ({ phase, loaded, total }) => {
+    if (phase === 'metadata') showStatus('Loading CAD metadata…')
+    else if (phase === 'hierarchy')
+      showStatus(`Loading hierarchy… ${(loaded / MB).toFixed(0)} / ${(total / MB).toFixed(0)} MB`)
   })
-  .catch((error: unknown) => {
-    console.error(error)
-    showStatus(error instanceof Error ? error.message : String(error), true)
-  })
+    .then((model) => {
+      cad = model
+      const longest = frameModel(cameras, model.coreBounds)
+      controls.movementSpeed = longest / 10
+      showStatus('')
+    })
+    .catch((error: unknown) => {
+      console.error(error)
+      showStatus(error instanceof Error ? error.message : String(error), true)
+    })
+}
 
 let gpuName = 'Unknown GPU'
 void detectGpuName().then((name) => (gpuName = name))
@@ -171,7 +177,17 @@ const render = () => {
   benchmark.recordFrame(delta * 1000)
 
   stats.update()
-  requestAnimationFrame(render)
+  scheduleFrame()
+}
+
+// Uncapped frame rate: requestAnimationFrame is locked to the display refresh, so the next frame
+// is started as soon as the GPU has finished this one instead. Waiting for the GPU (rather than
+// looping on a timer) keeps the frame time honest, since the CPU cannot queue frames faster than
+// they are rendered. The browser still presents at most one frame per refresh; the extra ones are
+// rendered and dropped. A hidden tab falls back to requestAnimationFrame, which pauses the loop.
+const scheduleFrame = () => {
+  if (document.hidden) requestAnimationFrame(render)
+  else void gpu.whenIdle().then(render, () => requestAnimationFrame(render))
 }
 
 render()

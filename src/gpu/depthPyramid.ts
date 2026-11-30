@@ -162,11 +162,11 @@ export class DepthPyramid {
    * Builds every level from the depth buffer given to `rebuild`. The depth buffer must not be an
    * attachment at this point, so this goes between render passes.
    */
-  encode(encoder: GPUCommandEncoder): void {
+  encode(encoder: GPUCommandEncoder, timestampWrites?: GPUComputePassTimestampWrites): void {
     if (this.levels.length === 0) return
     // One pass is enough: each dispatch is its own usage scope, and level n - 1 (read) and level n
     // (written) are different subresources of the texture.
-    const pass = encoder.beginComputePass({ label: 'depth pyramid' })
+    const pass = encoder.beginComputePass({ label: 'depth pyramid', timestampWrites })
     pass.setPipeline(this.reducePipeline)
     for (const level of this.levels) {
       pass.setBindGroup(0, level.bindGroup)

@@ -21,10 +21,18 @@ const CULL_UNIFORM_BYTES = 176
 const CULL_NEAR_FLOAT = 26
 const CULL_VIEW_PROJ_FLOAT = 28
 const FLAG_FRUSTUM = 1
+const CULL_PHASE_INT = 27
 const FLAG_OCCLUSION = 2
-// counters (4 x u32) then 4 timestamps (4 x u64)
+// Runs of the culling shader (PHASE_* in cull.wgsl); each has its own uniform buffer and bind group.
+const PHASE_EARLY = 0
+const PHASE_LATE = 1
+const PHASE_RESOLVE = 2
+const PHASE_COUNT = 3
+// Timestamp pairs (begin, end): early cull, render pass 1, depth pyramid, late cull, render pass 2.
+const QUERY_COUNT = 10
+// counters (4 x u32) then the timestamps (u64 each)
 const STAGING_COUNT = 3
-const STAGING_BYTES = 48
+const STAGING_BYTES = 16 + QUERY_COUNT * 8
 
 export interface GpuFrameStats {
   /** Cells the HLOD selection asked for, and how many survived culling. Read back from the GPU, one to two frames late. */
@@ -33,12 +41,14 @@ export interface GpuFrameStats {
   visibleTriangles: number
   /** Cells that passed the frustum test and were then rejected by the occlusion test. */
   occludedDraws: number
-  /** Indirect draws encoded this frame: every resident cell, culled or not. */
+  /** Indirect draws encoded this frame: every resident cell, culled or not, once per render pass. */
   issuedDraws: number
-  /** GPU milliseconds; null without `timestamp-query`. */
+  /** GPU milliseconds; null without `timestamp-query`. Cull and render add up both passes. */
   gpuMs: number | null
   cullMs: number | null
   renderMs: number | null
+  /** Depth pyramid build; null when two-pass occlusion culling is off. */
+  pyramidMs: number | null
   gpuBytes: number
   cells: number
 }
@@ -54,11 +64,14 @@ export interface RenderRequest {
   minimapCamera: THREE.OrthographicCamera | null
   /** Run the frustum test in the culling shader. */
   frustumCulling: boolean
-  /** Run the Hi-Z occlusion test in the culling shader (off while the culling frustum is frozen). */
+  /** Two-pass Hi-Z occlusion culling (off while the culling frustum is frozen). */
   occlusionCulling: boolean
   /** Keep culling against the last frustum while the camera moves freely. */
   freezeCulling: boolean
-  /** Bounding-box overlay, coloured by the culling result (green drawn, red culled, grey not selected). */
+  /**
+   * Bounding-box overlay, coloured by what the culling did with the cell: green drawn, red culled
+   * (outside the frustum or occluded), grey not selected.
+   */
   boxView: BoxView
   /** Draw the boxes through the geometry instead of depth-testing them against it. */
   boxesOnTop: boolean
@@ -111,6 +124,7 @@ export class GpuRenderer {
     gpuMs: null,
     cullMs: null,
     renderMs: null,
+    pyramidMs: null,
     gpuBytes: 0,
     cells: 0,
   }
@@ -137,10 +151,11 @@ export class GpuRenderer {
   private readonly minimapUniform: GPUBuffer
   private readonly mainBindGroup: GPUBindGroup
   private readonly minimapBindGroup: GPUBindGroup
-  private readonly cullUniform: GPUBuffer
+  /** One per phase: the phases differ only in `Params.phase`, but all are written before the frame is submitted. */
+  private readonly cullUniforms: GPUBuffer[] = []
   private readonly cullLayout: GPUBindGroupLayout
-  /** Holds a view of the depth pyramid, so it is recreated with it on resize. */
-  private cullBindGroup: GPUBindGroup | null = null
+  /** One per phase. They hold a view of the depth pyramid, so they are recreated with it on resize. */
+  private cullBindGroups: GPUBindGroup[] = []
   private readonly counters: GPUBuffer
   private readonly lineBuffer: GPUBuffer
 
@@ -148,6 +163,8 @@ export class GpuRenderer {
   private readonly resolveBuffer: GPUBuffer | null
   private readonly staging: GPUBuffer[] = []
   private readonly stagingBusy: boolean[] = []
+  /** Whether the frame copied into each staging buffer ran both passes (the late timestamps are valid). */
+  private readonly stagingTwoPass: boolean[] = []
 
   private depthTexture: GPUTexture | null = null
   private minimapDepthTexture: GPUTexture | null = null
@@ -162,8 +179,6 @@ export class GpuRenderer {
   private readonly planes = new Float32Array(PLANE_COUNT * 4)
   private readonly frustumLines = new Float32Array(24 * 3)
   private haveCullFrustum = false
-  /** The pyramid was built last frame from the current depth buffer, so the occlusion test may read it. */
-  private pyramidReady = false
   private readonly viewProjection = new THREE.Matrix4()
   private readonly corner = new THREE.Vector3()
 
@@ -254,8 +269,7 @@ export class GpuRenderer {
       entries: [
         { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
         { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
-        { binding: 2, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
-        { binding: 3, visibility: GPUShaderStage.VERTEX, buffer: { type: 'uniform' } },
+        { binding: 2, visibility: GPUShaderStage.VERTEX, buffer: { type: 'uniform' } },
       ],
     })
     const boxPipeline = (label: string, depthStencil: GPUDepthStencilState) =>
@@ -288,6 +302,8 @@ export class GpuRenderer {
           visibility: GPUShaderStage.COMPUTE,
           texture: { sampleType: 'unfilterable-float' },
         },
+        { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
       ],
     })
     this.cullPipeline = device.createComputePipeline({
@@ -313,11 +329,15 @@ export class GpuRenderer {
       entries: [{ binding: 0, resource: { buffer: this.minimapUniform } }],
     })
 
-    this.cullUniform = device.createBuffer({
-      label: 'cull params',
-      size: CULL_UNIFORM_BYTES,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    })
+    for (let phase = 0; phase < PHASE_COUNT; phase++) {
+      this.cullUniforms.push(
+        device.createBuffer({
+          label: `cull params, phase ${phase}`,
+          size: CULL_UNIFORM_BYTES,
+          usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+        }),
+      )
+    }
     this.counters = device.createBuffer({
       label: 'cull counters',
       size: 16,
@@ -332,9 +352,8 @@ export class GpuRenderer {
       layout: boxLayout,
       entries: [
         { binding: 0, resource: { buffer: this.store.boxes } },
-        { binding: 1, resource: { buffer: this.store.selectedBuffer } },
-        { binding: 2, resource: { buffer: this.store.args } },
-        { binding: 3, resource: { buffer: this.boxUniform } },
+        { binding: 1, resource: { buffer: this.store.status } },
+        { binding: 2, resource: { buffer: this.boxUniform } },
       ],
     })
     this.lineBuffer = device.createBuffer({
@@ -343,11 +362,13 @@ export class GpuRenderer {
       usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
     })
 
-    this.querySet = timestamps ? device.createQuerySet({ type: 'timestamp', count: 4 }) : null
+    this.querySet = timestamps
+      ? device.createQuerySet({ type: 'timestamp', count: QUERY_COUNT })
+      : null
     this.resolveBuffer = timestamps
       ? device.createBuffer({
           label: 'timestamps',
-          size: 32,
+          size: QUERY_COUNT * 8,
           usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC,
         })
       : null
@@ -360,6 +381,7 @@ export class GpuRenderer {
         }),
       )
       this.stagingBusy.push(false)
+      this.stagingTwoPass.push(false)
     }
   }
 
@@ -402,20 +424,22 @@ export class GpuRenderer {
     this.minimapDepthTexture = null
     this.depthTexture = this.createDepth('main depth')
     this.pyramid.rebuild(this.depthTexture)
-    // A fresh pyramid is all zeros (everything at the near plane): not usable until it is built once.
-    this.pyramidReady = false
-    this.cullBindGroup = this.device.createBindGroup({
-      label: 'cull',
-      layout: this.cullLayout,
-      entries: [
-        { binding: 0, resource: { buffer: this.cullUniform } },
-        { binding: 1, resource: { buffer: this.store.boxes } },
-        { binding: 2, resource: { buffer: this.store.selectedBuffer } },
-        { binding: 3, resource: { buffer: this.store.args } },
-        { binding: 4, resource: { buffer: this.counters } },
-        { binding: 5, resource: this.pyramid.view },
-      ],
-    })
+    this.cullBindGroups = this.cullUniforms.map((uniform, phase) =>
+      this.device.createBindGroup({
+        label: `cull, phase ${phase}`,
+        layout: this.cullLayout,
+        entries: [
+          { binding: 0, resource: { buffer: uniform } },
+          { binding: 1, resource: { buffer: this.store.boxes } },
+          { binding: 2, resource: { buffer: this.store.selectedBuffer } },
+          { binding: 3, resource: { buffer: this.store.args } },
+          { binding: 4, resource: { buffer: this.counters } },
+          { binding: 5, resource: this.pyramid.view },
+          { binding: 6, resource: { buffer: this.store.visibility } },
+          { binding: 7, resource: { buffer: this.store.status } },
+        ],
+      }),
+    )
   }
 
   render(request: RenderRequest): void {
@@ -430,7 +454,7 @@ export class GpuRenderer {
       boxesOnTop,
       pyramidMip,
     } = request
-    if (!this.depthTexture || !this.cullBindGroup) return
+    if (!this.depthTexture || this.cullBindGroups.length === 0) return
 
     // The culling frustum follows the camera unless frozen.
     this.viewProjection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse)
@@ -446,11 +470,14 @@ export class GpuRenderer {
     this.cullFloats.set(this.planes, 0)
     this.cullInts[24] = cellCount
     // The pyramid comes from the live camera, so the occlusion test makes no sense against a frozen frustum.
-    const testOcclusion = occlusionCulling && !freezeCulling && this.pyramidReady
-    this.cullInts[25] = (frustumCulling ? FLAG_FRUSTUM : 0) | (testOcclusion ? FLAG_OCCLUSION : 0)
+    const twoPass = occlusionCulling && !freezeCulling
+    this.cullInts[25] = (frustumCulling ? FLAG_FRUSTUM : 0) | (twoPass ? FLAG_OCCLUSION : 0)
     this.cullFloats[CULL_NEAR_FLOAT] = camera.near
     this.cullFloats.set(this.viewProjection.elements, CULL_VIEW_PROJ_FLOAT)
-    device.queue.writeBuffer(this.cullUniform, 0, this.cullParams)
+    for (let phase = 0; phase < PHASE_COUNT; phase++) {
+      this.cullInts[CULL_PHASE_INT] = phase
+      device.queue.writeBuffer(this.cullUniforms[phase], 0, this.cullParams)
+    }
     store.flush()
     const boxPipeline =
       boxView === 'off' || cellCount === 0
@@ -478,69 +505,59 @@ export class GpuRenderer {
     const staging = this.stagingBusy.indexOf(false)
 
     // 1. Reset the counters, 2. cull on the GPU: this is what decides which draws below do anything.
-    // The occlusion test reads the pyramid built at the end of the previous frame.
     encoder.clearBuffer(this.counters)
-    const compute = encoder.beginComputePass({
-      label: 'cull',
-      timestampWrites: this.querySet
-        ? { querySet: this.querySet, beginningOfPassWriteIndex: 0, endOfPassWriteIndex: 1 }
-        : undefined,
-    })
-    compute.setPipeline(this.cullPipeline)
-    compute.setBindGroup(0, this.cullBindGroup)
-    if (cellCount > 0) compute.dispatchWorkgroups(Math.ceil(cellCount / WORKGROUP_SIZE))
-    compute.end()
+    this.encodeCull(encoder, PHASE_EARLY, cellCount, 0)
 
     // 3. Draw every resident cell with an indirect draw; culled ones have instanceCount 0.
-    const main = encoder.beginRenderPass({
-      label: 'main view',
-      colorAttachments: [
-        {
-          view: target.createView(),
-          clearValue: this.clearColor(),
-          loadOp: 'clear',
-          storeOp: 'store',
-        },
-      ],
-      depthStencilAttachment: {
-        view: this.depthTexture.createView(),
-        depthClearValue: 1,
-        depthLoadOp: 'clear',
-        depthStoreOp: 'store',
-      },
-      timestampWrites: this.querySet
-        ? { querySet: this.querySet, beginningOfPassWriteIndex: 2, endOfPassWriteIndex: 3 }
-        : undefined,
-    })
+    let main = this.beginMainPass(encoder, target, this.depthTexture, true, 2)
     const issued = this.drawCells(main, this.mainBindGroup)
+
+    // 4. Two-pass occlusion culling: the depth of pass 1 becomes the pyramid, the culling shader runs
+    // again against it and rewrites the draw arguments, and pass 2 draws on top of pass 1.
+    if (twoPass) {
+      main.end()
+      this.pyramid.encode(encoder, this.stamps(4))
+      this.encodeCull(encoder, PHASE_LATE, cellCount, 6)
+      main = this.beginMainPass(encoder, target, this.depthTexture, false, 8)
+      this.drawCells(main, this.mainBindGroup)
+    }
     if (boxPipeline) this.drawBoxes(main, this.mainBindGroup, boxPipeline, cellCount)
     main.end()
 
-    // Depth pyramid from this frame's depth: next frame's occlusion test reads it.
-    const buildPyramid = occlusionCulling || pyramidMip !== null
-    if (buildPyramid) this.pyramid.encode(encoder)
-    this.pyramidReady = buildPyramid
+    // Debug view of the pyramid: the one the late cull just read, or one built only for the view.
     if (pyramidMip !== null) {
+      if (!twoPass) this.pyramid.encode(encoder)
       this.pyramid.encodeDebugView(encoder, target, pyramidMip, camera.near, camera.far)
     }
 
-    // 4. The minimap shows the same culling results from above, plus the culling frustum.
-    if (minimap) this.drawMinimap(encoder, target, boxPipeline, cellCount)
+    // 5. The minimap shows the same culling results from above, plus the culling frustum. After two
+    // passes the draw arguments only hold pass 2, so they are first rebuilt for "drawn by either pass".
+    if (minimap) {
+      if (twoPass) this.encodeCull(encoder, PHASE_RESOLVE, cellCount)
+      this.drawMinimap(encoder, target, boxPipeline, cellCount)
+    }
 
     if (this.pendingCapture) this.encodeCapture(encoder, target)
 
-    // 5. Counters and timestamps come back a frame or two later.
+    // 6. Counters and timestamps come back a frame or two later.
     if (staging >= 0) {
+      this.stagingTwoPass[staging] = twoPass
       encoder.copyBufferToBuffer(this.counters, 0, this.staging[staging], 0, 16)
       if (this.querySet && this.resolveBuffer) {
-        encoder.resolveQuerySet(this.querySet, 0, 4, this.resolveBuffer, 0)
-        encoder.copyBufferToBuffer(this.resolveBuffer, 0, this.staging[staging], 16, 32)
+        encoder.resolveQuerySet(this.querySet, 0, QUERY_COUNT, this.resolveBuffer, 0)
+        encoder.copyBufferToBuffer(
+          this.resolveBuffer,
+          0,
+          this.staging[staging],
+          16,
+          QUERY_COUNT * 8,
+        )
       }
     }
     device.queue.submit([encoder.finish()])
     if (staging >= 0) this.readBack(staging)
 
-    this.stats.issuedDraws = issued
+    this.stats.issuedDraws = issued * (twoPass ? 2 : 1)
     this.stats.cells = issued
     this.stats.gpuBytes =
       store.bytes +
@@ -582,6 +599,61 @@ export class GpuRenderer {
       size: [this.width, this.height],
       format: DEPTH_FORMAT,
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+    })
+  }
+
+  /** Timestamp writes for a pass, into the query pair starting at `index`. */
+  private stamps(index: number | undefined): GPUComputePassTimestampWrites | undefined {
+    if (!this.querySet || index === undefined) return undefined
+    return {
+      querySet: this.querySet,
+      beginningOfPassWriteIndex: index,
+      endOfPassWriteIndex: index + 1,
+    }
+  }
+
+  /** One run of the culling shader over every slot. */
+  private encodeCull(
+    encoder: GPUCommandEncoder,
+    phase: number,
+    cellCount: number,
+    queryIndex?: number,
+  ): void {
+    const pass = encoder.beginComputePass({
+      label: `cull, phase ${phase}`,
+      timestampWrites: this.stamps(queryIndex),
+    })
+    pass.setPipeline(this.cullPipeline)
+    pass.setBindGroup(0, this.cullBindGroups[phase])
+    if (cellCount > 0) pass.dispatchWorkgroups(Math.ceil(cellCount / WORKGROUP_SIZE))
+    pass.end()
+  }
+
+  /** A render pass on the main view: the first one of the frame clears, a later one draws on top. */
+  private beginMainPass(
+    encoder: GPUCommandEncoder,
+    target: GPUTexture,
+    depth: GPUTexture,
+    first: boolean,
+    queryIndex: number,
+  ): GPURenderPassEncoder {
+    return encoder.beginRenderPass({
+      label: first ? 'main view, pass 1' : 'main view, pass 2',
+      colorAttachments: [
+        {
+          view: target.createView(),
+          clearValue: this.clearColor(),
+          loadOp: first ? 'clear' : 'load',
+          storeOp: 'store',
+        },
+      ],
+      depthStencilAttachment: {
+        view: depth.createView(),
+        depthClearValue: 1,
+        depthLoadOp: first ? 'clear' : 'load',
+        depthStoreOp: 'store',
+      },
+      timestampWrites: this.stamps(queryIndex),
     })
   }
 
@@ -677,6 +749,11 @@ export class GpuRenderer {
     this.device.queue.writeBuffer(this.lineBuffer, 0, this.frustumLines)
   }
 
+  /** Resolves once the GPU has finished everything submitted so far. */
+  whenIdle(): Promise<void> {
+    return this.device.queue.onSubmittedWorkDone()
+  }
+
   private encodeCapture(encoder: GPUCommandEncoder, target: GPUTexture): void {
     const resolve = this.pendingCapture
     this.pendingCapture = null
@@ -715,12 +792,17 @@ export class GpuRenderer {
         s.visibleTriangles = counts[2]
         s.occludedDraws = counts[3]
         if (this.querySet) {
-          const t = new BigUint64Array(data, 16, 4)
-          const ms = (from: number, to: number) =>
-            t[to] >= t[from] ? Number(t[to] - t[from]) / 1e6 : null
-          s.cullMs = ms(0, 1)
-          s.renderMs = ms(2, 3)
-          s.gpuMs = s.cullMs !== null && s.renderMs !== null ? s.cullMs + s.renderMs : null
+          const t = new BigUint64Array(data, 16, QUERY_COUNT)
+          const ms = (from: number) =>
+            t[from + 1] >= t[from] ? Number(t[from + 1] - t[from]) / 1e6 : null
+          const sum = (...parts: (number | null)[]) =>
+            parts.reduce<number | null>((a, b) => (a === null || b === null ? null : a + b), 0)
+          // The late queries are only written (and only meaningful) on two-pass frames.
+          const twoPass = this.stagingTwoPass[index]
+          s.cullMs = twoPass ? sum(ms(0), ms(6)) : ms(0)
+          s.renderMs = twoPass ? sum(ms(2), ms(8)) : ms(2)
+          s.pyramidMs = twoPass ? ms(4) : null
+          s.gpuMs = sum(s.cullMs, s.renderMs, s.pyramidMs ?? 0)
         }
       })
       .catch(() => {

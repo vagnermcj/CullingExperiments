@@ -22,6 +22,10 @@ export class CellStore implements CellSink {
   readonly boxes: GPUBuffer
   readonly selectedBuffer: GPUBuffer
   readonly args: GPUBuffer
+  /** One u32 per slot, owned by the culling shader: its memory between frames. Zeroed when a slot is (re)used. */
+  readonly visibility: GPUBuffer
+  /** One u32 per slot, written by the culling shader every frame: what happened to the cell (STATUS_* in cull.wgsl). */
+  readonly status: GPUBuffer
   /** CPU copy of `boxes`: 8 floats per slot (min.xyz, 0, max.xyz, 0). */
   readonly boxCpu = new Float32Array(MAX_SLOTS * 8)
 
@@ -53,6 +57,16 @@ export class CellStore implements CellSink {
         GPUBufferUsage.INDIRECT |
         GPUBufferUsage.COPY_DST |
         GPUBufferUsage.COPY_SRC,
+    })
+    this.visibility = device.createBuffer({
+      label: 'cell visibility',
+      size: MAX_SLOTS * 4,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    })
+    this.status = device.createBuffer({
+      label: 'cell status',
+      size: MAX_SLOTS * 4,
+      usage: GPUBufferUsage.STORAGE,
     })
   }
 
@@ -106,6 +120,8 @@ export class CellStore implements CellSink {
       slot * ARGS_BYTES,
       new Uint32Array([stored.indexCount, 0, 0, 0, 0]),
     )
+    // The slot may have held another cell: the new one starts with no history.
+    device.queue.writeBuffer(this.visibility, slot * 4, new Uint32Array(1))
     this.selectedCpu[slot] = 0
     this.dirty = true
     return slot

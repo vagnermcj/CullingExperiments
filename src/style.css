@@ -78,6 +78,42 @@ body {
   pointer-events: auto;
 }
 
+/* Tab bar above the Leva panel: one category of controls is shown at a time. Colours follow Leva's default theme. */
+.controls-tabs {
+  display: flex;
+  background: #292d39;
+  border-bottom: 1px solid #181c20;
+}
+
+.controls-tabs button {
+  flex: 1 1 auto;
+  padding: 0.55rem 0.3rem;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: none;
+  color: #8c92a4;
+  font:
+    500 11px 'JetBrains Mono',
+    ui-monospace,
+    monospace;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.controls-tabs button:hover {
+  color: #fefefe;
+}
+
+.controls-tabs button.active {
+  color: #fefefe;
+  border-bottom-color: #007bff;
+  background: #181c20;
+}
+
+.controls-tabs button.controls-collapse {
+  flex: 0 0 1.8rem;
+}
+
 h1 {
   margin: 0.35rem 0;
   font-size: clamp(1.45rem, 3vw, 2.1rem);

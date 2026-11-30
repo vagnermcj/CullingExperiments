@@ -22,7 +22,7 @@ See `README.md` for the full description of loading, HLOD selection, the GPU fru
 
 This is a learning project. The user is studying these culling techniques, and the point is for them to understand and implement each one themselves, not to reach a finished renderer quickly. Favour explanations, references and pointers over ready-made solutions: when asked about a technique, explain the idea, the trade-offs and where it plugs into the code, and leave the implementation to the user unless they explicitly ask for code.
 
-Status: GPU frustum culling is done. **What remains is the two-pass Hi-Z occlusion culling.**
+Status: GPU frustum culling is done and the two-pass Hi-Z occlusion culling is implemented. **What remains is validating and measuring it** (visual checks by the user, per-stage timings, benchmark).
 
 ### Output style: Learning
 
@@ -36,7 +36,8 @@ Work in the **Learning** output style:
 ## Working rules
 
 - **The user writes the culling techniques by hand, to learn them.** Follow the Learning output style above: Claude may build the infrastructure around occlusion culling, but not the core pieces listed there, unless explicitly asked for that specific piece. Loading, HLOD, environment, tooling and benchmark work is fine. When unsure whether something is "the technique" or "the environment", ask.
-- The occlusion extension point is already marked in `cull.wgsl` (reserved `FLAG_OCCLUSION` bit, a spot after the frustum test). The main pass renders to a `depth32float` texture with `TEXTURE_BINDING` usage and no MSAA, so a depth pyramid can be built from it.
+- Occlusion culling state: the depth pyramid reduction (`hiz.wgsl`) and the Hi-Z test (`occluded` in `cull.wgsl`) are written by the user. The renderer runs the two-pass frame (early cull, pass 1, pyramid, late cull, pass 2) with a per-slot `visibility` buffer (memory between frames) and a `status` buffer (what happened to each cell, read by the box overlay and the minimap). The two-pass decision in `cull.wgsl` (`main`) is also written by the user: `visibility[slot]` holds "visible at the end of last frame", pass 1 draws those cells, and the late cull tests every in-frustum cell and draws the visible ones pass 1 missed. The level choice and sampling in `occluded` were written by Claude at the user's request: the test reads the finest level where the rectangle spans at most `MAX_SPAN` texels and loops over every texel it touches (texel ranges are shifted down from level 0, not `uv * size` of the level). There is no open `TODO(human)`; the technique still has to be validated visually and measured.
+- The main pass renders to a `depth32float` texture with `TEXTURE_BINDING` usage and no MSAA; depth is 0 = near, 1 = far (not reversed), so the pyramid keeps the max.
 - Culled cells are simply not drawn, everywhere (main view and minimap). No tinted or debug-coloured "culled" geometry.
 - Code, comments and UI text are in English. Chat with the user in Portuguese.
 

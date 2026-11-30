@@ -1,9 +1,21 @@
 import * as THREE from 'three'
 
 export interface BenchmarkPath {
-  /** Writes the camera position and look-at target for t in [0, 1); the path is a closed loop at constant speed. */
+  /**
+   * Writes the camera position and look-at target for t in [0, 1). The path is a closed loop, flown
+   * slower the closer the camera is to the model.
+   */
   sample(t: number, position: THREE.Vector3, target: THREE.Vector3): void
 }
+
+const PACE_SAMPLES = 1024
+/** Speed inside the model's bounds, as a fraction of the speed far from it. */
+const INSIDE_SPEED = 0.15
+/** Full speed is reached this far from the bounds, in fractions of the model's longest side. */
+const FAR_FRACTION = 0.35
+/** Half width of the easing window, in samples (about 3% of the lap on each side), and how often it is applied. */
+const EASE_RADIUS = 32
+const EASE_PASSES = 2
 
 /**
  * The flight, in fractions of the model's bounds so it fits any model of this kind: a wide overview,
@@ -45,11 +57,57 @@ export const createBenchmarkPath = (bounds: THREE.Box3): BenchmarkPath => {
     'centripetal',
   )
 
+  positions.arcLengthDivisions = PACE_SAMPLES
+  positions.updateArcLengths()
+
+  // Pacing. At constant speed the close passes rush by (everything is near, so the parallax is large)
+  // while the far legs crawl. The camera instead slows down as it nears the model and is slowest
+  // inside its bounds, like a pilot would. `cost[i]` is the time spent per unit of length at arc
+  // fraction i / PACE_SAMPLES; the run still lasts exactly the chosen duration, so the far legs pay
+  // for the slow ones.
+  const farDistance = longest * FAR_FRACTION
+  const point = new THREE.Vector3()
+  let cost = new Float64Array(PACE_SAMPLES)
+  for (let i = 0; i < PACE_SAMPLES; i++) {
+    positions.getPointAt(i / PACE_SAMPLES, point)
+    const far = THREE.MathUtils.smoothstep(bounds.distanceToPoint(point), 0, farDistance)
+    cost[i] = 1 / (INSIDE_SPEED + (1 - INSIDE_SPEED) * far)
+  }
+  // Blurred around the loop so the camera eases in and out instead of braking at the bounds.
+  for (let pass = 0; pass < EASE_PASSES; pass++) {
+    const blurred = new Float64Array(PACE_SAMPLES)
+    for (let i = 0; i < PACE_SAMPLES; i++) {
+      let total = 0
+      for (let k = -EASE_RADIUS; k <= EASE_RADIUS; k++)
+        total += cost[(i + k + PACE_SAMPLES) % PACE_SAMPLES]
+      blurred[i] = total / (2 * EASE_RADIUS + 1)
+    }
+    cost = blurred
+  }
+  // time[i]: fraction of the lap elapsed when the camera reaches arc fraction i / PACE_SAMPLES.
+  const time = new Float64Array(PACE_SAMPLES + 1)
+  for (let i = 0; i < PACE_SAMPLES; i++) time[i + 1] = time[i] + cost[i]
+  const lap = time[PACE_SAMPLES]
+  for (let i = 1; i <= PACE_SAMPLES; i++) time[i] /= lap
+
+  const arcFraction = (u: number): number => {
+    let low = 0
+    let high = PACE_SAMPLES
+    while (high - low > 1) {
+      const mid = (low + high) >> 1
+      if (time[mid] <= u) low = mid
+      else high = mid
+    }
+    return (low + (u - time[low]) / (time[high] - time[low])) / PACE_SAMPLES
+  }
+
   return {
     sample(t, position, target) {
-      const u = t - Math.floor(t)
-      positions.getPointAt(u, position)
-      targets.getPointAt(u, target)
+      // Both curves are read at the same curve parameter, so the look-at target stays in step with the
+      // camera (each waypoint is reached with its own target) instead of drifting along its own length.
+      const k = positions.getUtoTmapping(arcFraction(t - Math.floor(t)), 0)
+      positions.getPoint(k, position)
+      targets.getPoint(k, target)
     },
   }
 }

@@ -44,7 +44,7 @@ GPU   1. clear the counters
 
 ## Benchmark (`src/benchmark/`)
 
-A game-style benchmark: pick a technique and a duration in the **Benchmark** panel (top right) and press **Play**. The camera then flies a fixed closed loop around and through the model (`cameraPath.ts`, edit its waypoints to change what is measured) while the panel shows live numbers; **Esc** cancels and puts the camera back.
+A game-style benchmark: pick a technique and a duration in the **Benchmark** panel (top right) and press **Play**. The camera then flies a fixed closed loop around and through the model (`cameraPath.ts`, edit its waypoints to change what is measured), slowing down as it nears the model and flying slowest inside it, while the panel shows live numbers; **Esc** cancels and puts the camera back.
 
 - **Phases:** an optional warm-up lap (the same loop at 3x speed, so the recorded lap measures rendering rather than streaming), a short wait until the loads settle, then the recorded lap. The path is driven by time, so every run sees the same poses.
 - **Results:** average FPS, 1% / 0.1% lows, frame-time percentiles, GPU time, CPU update/render time, triangles, draw calls, selected cells and resident memory, plus a chart of any of them over the run (including the GPU time of the culling pass). **Save** keeps the run (name it first), **Discard** throws it away.

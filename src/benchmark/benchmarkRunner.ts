@@ -207,10 +207,10 @@ export class BenchmarkRunner {
   }
 
   /** Keeps the finished run in the history. Returns an error message, or null when saved. */
-  saveResult(label: string): string | null {
+  async saveResult(label: string): Promise<string | null> {
     const run = this.current.result
     if (!run) return null
-    const error = benchmarkStorage.save({ ...run, label: label.trim() || run.label })
+    const error = await benchmarkStorage.save({ ...run, label: label.trim() || run.label })
     if (error) return error
     this.set({ phase: 'idle', result: null, notice: 'Benchmark saved.' })
     return null

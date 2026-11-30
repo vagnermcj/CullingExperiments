@@ -5,7 +5,13 @@ import type { PerfSnapshot } from './performance'
 import type { CadSettings, CadStats } from './cad/types'
 import type { BoxView } from './gpu/renderer'
 import { activeScene, switchScene, type SceneId } from './cad/testScene'
-import { CULLING_MODES, cullingConfig, usesFrustum, usesOcclusion } from './cad/cullingHooks'
+import {
+  CULLING_MODES,
+  cullingConfig,
+  usesCpuFrustum,
+  usesFrustum,
+  usesOcclusion,
+} from './cad/cullingHooks'
 
 const MB = 2 ** 20
 
@@ -131,7 +137,12 @@ const CadTab = ({ cadSettings }: Pick<ControlsPanelProps, 'cadSettings'>) => {
 
 const techniqueLabel = () => {
   const label = CULLING_MODES.find((m) => m.id === cullingConfig.mode)?.label ?? cullingConfig.mode
-  return `${label} (frustum ${usesFrustum(cullingConfig.mode) ? 'ON' : 'OFF'}, occlusion ${
+  const frustum = usesFrustum(cullingConfig.mode)
+    ? 'GPU'
+    : usesCpuFrustum(cullingConfig.mode)
+      ? 'CPU'
+      : 'OFF'
+  return `${label} (frustum ${frustum}, occlusion ${
     usesOcclusion(cullingConfig.mode) ? 'ON' : 'OFF'
   })`
 }

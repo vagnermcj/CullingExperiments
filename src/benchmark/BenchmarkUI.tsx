@@ -247,7 +247,10 @@ const Results = ({ runner, run }: { runner: BenchmarkRunner; run: BenchmarkRun }
         </label>
         {error && <p className="bench-error">{error}</p>}
         <div className="bench-actions">
-          <button className="primary" onClick={() => setError(runner.saveResult(label) ?? '')}>
+          <button
+            className="primary"
+            onClick={() => void runner.saveResult(label).then((message) => setError(message ?? ''))}
+          >
             Save
           </button>
           <button onClick={() => runner.discardResult()}>Discard</button>

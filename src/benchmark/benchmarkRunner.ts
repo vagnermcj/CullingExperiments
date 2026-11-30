@@ -1,6 +1,6 @@
 import * as THREE from 'three'
 import type { CadSettings, CadStats } from '../cad/types'
-import { CULLING_MODES, cullingConfig } from '../cad/cullingHooks'
+import { CULLING_MODES, cullingConfig, type CullingMode } from '../cad/cullingHooks'
 import type { PerformanceMonitor } from '../performance'
 import { createBenchmarkPath, type BenchmarkPath } from './cameraPath'
 import { benchmarkStorage } from './storage'
@@ -27,11 +27,56 @@ const SKIP_FRAMES_AFTER_START = 2
 const NOTIFY_MS = 100
 const MB = 2 ** 20
 
+export const BENCHMARK_DURATIONS = [30, 60, 120]
+
+const warmupLapSec = (durationSec: number) => Math.max(MIN_WARMUP_SEC, durationSec / WARMUP_SPEEDUP)
+
+const scenarioLabel = (mode: CullingMode) => CULLING_MODES.find((m) => m.id === mode)?.label ?? mode
+
+const submissionLabel = (multiDraw: boolean) => (multiDraw ? 'multi-draw' : 'draw per cell')
+
+/**
+ * The runs of a mega benchmark: every duration, for every technique, with multi-draw on and off
+ * (off only when the device lacks it). The two submissions of a technique run back to back, so the
+ * pair that is compared most directly sees the same thermal state.
+ */
+const megaBenchmarkPlan = (multiDrawSupported: boolean, warmup: boolean): BenchmarkOptions[] => {
+  const submissions = multiDrawSupported ? [true, false] : [false]
+  return BENCHMARK_DURATIONS.flatMap((durationSec) =>
+    CULLING_MODES.flatMap((mode) =>
+      submissions.map((multiDraw) => ({ scenario: mode.id, durationSec, warmup, multiDraw })),
+    ),
+  )
+}
+
+/** Lower bound of how long a plan takes: the laps, without the wait for the streaming to settle. */
+export const planSeconds = (plan: BenchmarkOptions[]): number =>
+  plan.reduce(
+    (total, job) =>
+      total +
+      job.durationSec +
+      (job.warmup ? warmupLapSec(job.durationSec) : 0) +
+      SETTLE_STABLE_SEC,
+    0,
+  )
+
+interface Queue {
+  batch: { id: string; label: string }
+  jobs: BenchmarkOptions[]
+  index: number
+  /** Saves still in flight or done; each resolves to an error message, or null when saved. */
+  saves: Promise<string | null>[]
+  /** What the user had selected before the queue started. */
+  restore: { mode: CullingMode; multiDraw: boolean }
+}
+
 export interface BenchmarkDeps {
   camera: THREE.PerspectiveCamera
   perf: PerformanceMonitor
   cadSettings: CadSettings
   cadStats: CadStats
+  /** The live draw submission setting, shared with the Culling tab and the frame loop. */
+  draw: { multiDraw: boolean; supported: boolean }
   /** Null until the model has loaded. */
   getModel: () => { name: string; bounds: THREE.Box3 } | null
   getSystem: () => SystemInfo
@@ -67,6 +112,7 @@ export class BenchmarkRunner {
   private current: BenchmarkState = {
     phase: 'idle',
     options: null,
+    queue: null,
     progress: 0,
     elapsed: 0,
     live: emptyLive(),
@@ -78,6 +124,7 @@ export class BenchmarkRunner {
 
   private path: BenchmarkPath | null = null
   private options: BenchmarkOptions | null = null
+  private queue: Queue | null = null
   private phaseTime = 0
   private stableTime = 0
   private skipFrames = 0
@@ -106,29 +153,36 @@ export class BenchmarkRunner {
   }
 
   start(options: BenchmarkOptions): boolean {
-    const model = this.deps.getModel()
-    if (!model) {
-      this.set({ notice: 'The model is still loading.' })
-      return false
-    }
-    if (this.active) return false
+    if (!this.takeCamera()) return false
+    this.begin(options)
+    return true
+  }
 
-    const { camera, cadSettings } = this.deps
-    this.savedPosition.copy(camera.position)
-    this.savedQuaternion.copy(camera.quaternion)
-    this.path = createBenchmarkPath(model.bounds)
-    this.options = options
-    cullingConfig.mode = options.scenario
-    cadSettings.frozen = false
-    this.samples = []
-    this.phaseTime = 0
-    this.stableTime = 0
-    this.enter(options.warmup ? 'warmup' : 'settle', {
-      options,
-      result: null,
-      notice: '',
-      elapsed: 0,
-    })
+  /** The runs `startMega` would queue on this device. */
+  megaPlan(warmup: boolean): BenchmarkOptions[] {
+    return megaBenchmarkPlan(this.deps.draw.supported, warmup)
+  }
+
+  /**
+   * Runs every technique at every duration, with multi-draw on and off, one after the other. Each
+   * run is saved to the history as soon as it ends, so nobody has to sit through the results screens.
+   */
+  startMega(warmup: boolean): boolean {
+    const { draw } = this.deps
+    const jobs = this.megaPlan(warmup)
+    if (!this.takeCamera()) return false
+    const startedAt = Date.now()
+    this.queue = {
+      batch: {
+        id: `mega-${startedAt.toString(36)}`,
+        label: `Mega ${new Date(startedAt).toLocaleString()}`,
+      },
+      jobs,
+      index: 0,
+      saves: [],
+      restore: { mode: cullingConfig.mode, multiDraw: draw.multiDraw },
+    }
+    this.begin(jobs[0])
     return true
   }
 
@@ -136,7 +190,19 @@ export class BenchmarkRunner {
     if (!this.active) return
     this.restoreCamera()
     this.samples = []
-    this.enter('idle', { notice: 'Benchmark cancelled.', result: null, elapsed: 0 })
+    const { queue } = this
+    if (!queue) {
+      this.enter('idle', { notice: 'Benchmark cancelled.', result: null, elapsed: 0 })
+      return
+    }
+    this.queue = null
+    this.restoreSelection(queue)
+    this.enter('idle', {
+      notice: `Mega benchmark cancelled during run ${queue.index + 1} of ${queue.jobs.length}; the finished runs were saved.`,
+      result: null,
+      queue: null,
+      elapsed: 0,
+    })
   }
 
   /** Called once per frame before rendering; moves the camera while a benchmark runs. */
@@ -148,7 +214,7 @@ export class BenchmarkRunner {
 
     switch (this.current.phase) {
       case 'warmup': {
-        const lap = Math.max(MIN_WARMUP_SEC, durationSec / WARMUP_SPEEDUP)
+        const lap = warmupLapSec(durationSec)
         this.pose(this.phaseTime / lap)
         if (this.phaseTime >= lap) this.enter('settle', {})
         else this.progress(this.phaseTime / lap)
@@ -224,6 +290,74 @@ export class BenchmarkRunner {
     if (this.current.notice) this.set({ notice: '' })
   }
 
+  /** Remembers where the user's camera was and builds the path. False when a run cannot start now. */
+  private takeCamera(): boolean {
+    const model = this.deps.getModel()
+    if (!model) {
+      this.set({ notice: 'The model is still loading.' })
+      return false
+    }
+    if (this.active) return false
+    const { camera } = this.deps
+    this.savedPosition.copy(camera.position)
+    this.savedQuaternion.copy(camera.quaternion)
+    this.path = createBenchmarkPath(model.bounds)
+    return true
+  }
+
+  /** Starts one run; the camera is already ours. */
+  private begin(options: BenchmarkOptions): void {
+    const { cadSettings, draw } = this.deps
+    this.options = options
+    cullingConfig.mode = options.scenario
+    if (options.multiDraw !== undefined) draw.multiDraw = options.multiDraw && draw.supported
+    cadSettings.frozen = false
+    this.samples = []
+    this.enter(options.warmup ? 'warmup' : 'settle', {
+      options,
+      queue: this.queue ? { index: this.queue.index, total: this.queue.jobs.length } : null,
+      result: null,
+      notice: '',
+      elapsed: 0,
+    })
+  }
+
+  private restoreSelection(queue: Queue): void {
+    cullingConfig.mode = queue.restore.mode
+    this.deps.draw.multiDraw = queue.restore.multiDraw
+  }
+
+  /** A queued run ended: save it in the background and move on, or wrap the queue up after the last one. */
+  private advanceQueue(queue: Queue, run: BenchmarkRun | null): void {
+    queue.saves.push(run ? benchmarkStorage.save(run) : Promise.resolve('No frames were recorded.'))
+    queue.index++
+    if (queue.index < queue.jobs.length) {
+      this.begin(queue.jobs[queue.index])
+      return
+    }
+
+    this.queue = null
+    this.restoreCamera()
+    this.restoreSelection(queue)
+    const total = queue.jobs.length
+    this.enter('idle', {
+      notice: `Mega benchmark finished; saving ${total} runs…`,
+      queue: null,
+      elapsed: 0,
+    })
+    void Promise.all(queue.saves).then((results) => {
+      const errors = results.filter((r): r is string => r !== null)
+      // Leave whatever the user started in the meantime alone.
+      if (this.current.phase !== 'idle') return
+      this.set({
+        notice:
+          errors.length === 0
+            ? `Mega benchmark finished: ${total} runs saved to the history.`
+            : `Mega benchmark finished: ${total - errors.length} of ${total} runs saved. ${errors[0]}`,
+      })
+    })
+  }
+
   private pose(t: number): void {
     const { camera } = this.deps
     this.path!.sample(t, this.scratchPosition, this.scratchTarget)
@@ -266,9 +400,13 @@ export class BenchmarkRunner {
   }
 
   private finish(): void {
-    this.restoreCamera()
     const run = this.buildRun()
     this.samples = []
+    if (this.queue) {
+      this.advanceQueue(this.queue, run)
+      return
+    }
+    this.restoreCamera()
     if (!run) {
       this.enter('idle', { notice: 'No frames were recorded.', elapsed: 0 })
       return
@@ -312,13 +450,17 @@ export class BenchmarkRunner {
       maxPendingLoads: Math.max(...col((s) => s.pendingLoads)),
     }
 
-    const scenarioLabel =
-      CULLING_MODES.find((m) => m.id === options.scenario)?.label ?? options.scenario
+    const technique = scenarioLabel(options.scenario)
     const createdAt = Date.now()
+    const batch = this.queue?.batch
     return {
       id: `${createdAt.toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
       createdAt,
-      label: `${scenarioLabel} ${new Date(createdAt).toLocaleString()}`,
+      // Queued runs are told apart by what varies inside the batch, not by the time they ran.
+      label: batch
+        ? `${technique} · ${options.durationSec}s · ${submissionLabel(this.deps.draw.multiDraw)}`
+        : `${technique} ${new Date(createdAt).toLocaleString()}`,
+      ...(batch ? { batch } : {}),
       scenario: options.scenario,
       durationSec: options.durationSec,
       warmup: options.warmup,

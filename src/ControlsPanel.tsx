@@ -21,6 +21,8 @@ interface ControlsPanelProps {
   topViewConfigRef: { current: { enabled: boolean } }
   boxViewRef: { current: { view: BoxView; onTop: boolean } }
   pyramidViewRef: { current: { mip: number } }
+  /** How the draws are submitted; `supported` is false when the device lacks multi-draw indirect. */
+  drawRef: { current: { multiDraw: boolean; supported: boolean } }
   cadSettings: CadSettings
   cadStats: CadStats
 }
@@ -147,12 +149,25 @@ const techniqueLabel = () => {
   })`
 }
 
-type CullingTabProps = Pick<ControlsPanelProps, 'boxViewRef' | 'pyramidViewRef'>
+type CullingTabProps = Pick<ControlsPanelProps, 'boxViewRef' | 'pyramidViewRef' | 'drawRef'>
 
-const CullingTab = ({ boxViewRef, pyramidViewRef }: CullingTabProps) => {
+const CullingTab = ({ boxViewRef, pyramidViewRef, drawRef }: CullingTabProps) => {
   const [values, setCulling] = useControls(() => ({
     technique: readout(techniqueLabel()),
     freezeFrustum: { value: cullingConfig.freeze, label: 'freeze culling frustum' },
+    // One draw command per slot block instead of one per cell. Experimental in Chromium, behind a flag.
+    multiDraw: {
+      value: drawRef.current.multiDraw,
+      label: drawRef.current.supported ? 'multi-draw indirect' : 'multi-draw (unsupported)',
+      disabled: !drawRef.current.supported,
+      // Written here rather than in the effect below: the effect also runs when another value changes
+      // (the technique readout during a benchmark queue) and would put a stale checkbox back over the
+      // setting the benchmark just chose.
+      onChange: (value: boolean) => {
+        drawRef.current.multiDraw = value && drawRef.current.supported
+      },
+      transient: false,
+    },
     boxView: {
       value: boxViewRef.current.view,
       options: {
@@ -175,13 +190,14 @@ const CullingTab = ({ boxViewRef, pyramidViewRef }: CullingTabProps) => {
   }))
 
   // The technique is chosen in the Benchmark panel; showing it here makes it obvious when the GPU test is off.
+  // The mega benchmark also flips multi-draw between runs, so the checkbox follows the live setting.
   useEffect(() => {
     const id = window.setInterval(
-      () => setCulling({ technique: techniqueLabel() }),
+      () => setCulling({ technique: techniqueLabel(), multiDraw: drawRef.current.multiDraw }),
       PANEL_REFRESH_MS,
     )
     return () => window.clearInterval(id)
-  }, [setCulling])
+  }, [setCulling, drawRef])
 
   useEffect(() => {
     cullingConfig.freeze = values.freezeFrustum
@@ -301,6 +317,7 @@ export const ControlsPanel = ({
   topViewConfigRef,
   boxViewRef,
   pyramidViewRef,
+  drawRef,
   cadSettings,
   cadStats,
 }: ControlsPanelProps) => {
@@ -342,7 +359,9 @@ export const ControlsPanel = ({
         <TopViewTab topCameraRef={topCameraRef} topViewConfigRef={topViewConfigRef} />
       )}
       {tab === 'CAD' && <CadTab cadSettings={cadSettings} />}
-      {tab === 'Culling' && <CullingTab boxViewRef={boxViewRef} pyramidViewRef={pyramidViewRef} />}
+      {tab === 'Culling' && (
+        <CullingTab boxViewRef={boxViewRef} pyramidViewRef={pyramidViewRef} drawRef={drawRef} />
+      )}
       {tab === 'Perf' && <PerfTab perfRef={perfRef} />}
       {tab === 'Stats' && <StatsTab perfRef={perfRef} cadStats={cadStats} />}
       <Leva fill flat hidden={collapsed} titleBar={false} hideCopyButton />

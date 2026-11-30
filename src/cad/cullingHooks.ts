@@ -1,13 +1,12 @@
 import { Matrix4, type Box3, type PerspectiveCamera } from 'three'
 import { PLANE_COUNT, extractFrustumPlanes } from '../gpu/frustum'
 
-export type CullingMode = 'none' | 'cpu-frustum' | 'frustum' | 'occlusion' | 'frustum+occlusion'
+export type CullingMode = 'none' | 'cpu-frustum' | 'frustum' | 'frustum+occlusion'
 
 export const CULLING_MODES: { id: CullingMode; label: string }[] = [
   { id: 'none', label: 'No technique' },
   { id: 'cpu-frustum', label: 'Frustum (CPU baseline)' },
   { id: 'frustum', label: 'Frustum' },
-  { id: 'occlusion', label: 'Occlusion' },
   { id: 'frustum+occlusion', label: 'Frustum + occlusion' },
 ]
 
@@ -20,8 +19,7 @@ export const cullingConfig: { mode: CullingMode; freeze: boolean } = {
 export const usesFrustum = (mode: CullingMode): boolean =>
   mode === 'frustum' || mode === 'frustum+occlusion'
 
-export const usesOcclusion = (mode: CullingMode): boolean =>
-  mode === 'occlusion' || mode === 'frustum+occlusion'
+export const usesOcclusion = (mode: CullingMode): boolean => mode === 'frustum+occlusion'
 
 /** The frustum test runs on the CPU, during the HLOD traversal (the GPU test is off in this mode). */
 export const usesCpuFrustum = (mode: CullingMode): boolean => mode === 'cpu-frustum'

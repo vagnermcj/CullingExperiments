@@ -6,6 +6,8 @@ export interface BenchmarkOptions {
   durationSec: number
   /** Fly one fast lap first so the recorded lap measures rendering, not streaming. */
   warmup: boolean
+  /** Forces the draw submission for this run (mega benchmark); left as the Culling tab has it when missing. */
+  multiDraw?: boolean
 }
 
 /** One time slice of the run, averaged over the frames that fall in it. */
@@ -54,12 +56,20 @@ export interface SystemInfo {
   resolution: [number, number]
   pixelRatio: number
   gpuTiming: boolean
+  /**
+   * How the draws were submitted: one indirect draw per resident cell, or one multi-draw per slot block.
+   * Missing in runs saved before the shared geometry pages (one indirect draw and four buffers per cell).
+   */
+  drawSubmission?: 'per-cell' | 'multi-draw'
 }
 
 export interface BenchmarkRun {
   id: string
   createdAt: number
   label: string
+  /** Set on the runs of one mega benchmark, so the history can show them together. */
+  batch?: { id: string; label: string }
+  /** Runs saved before the occlusion-only scenario was removed may still hold `'occlusion'`. */
   scenario: CullingMode
   durationSec: number
   warmup: boolean
@@ -99,6 +109,8 @@ export interface LiveStats {
 export interface BenchmarkState {
   phase: BenchmarkPhase
   options: BenchmarkOptions | null
+  /** Position in the mega benchmark queue (`index` is 0-based); null for a single run. */
+  queue: { index: number; total: number } | null
   /** Progress through the current phase, 0..1. */
   progress: number
   elapsed: number

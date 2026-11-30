@@ -105,11 +105,20 @@ if (activeScene === 'wall') {
 let gpuName = 'Unknown GPU'
 void detectGpuName().then((name) => (gpuName = name))
 
+/**
+ * Multi-draw is used whenever the device has it; the Culling tab can turn it off to compare, and the
+ * mega benchmark flips it between runs.
+ */
+const drawRef = {
+  current: { multiDraw: gpu.multiDrawSupported, supported: gpu.multiDrawSupported },
+}
+
 const benchmark = new BenchmarkRunner({
   camera,
   perf,
   cadSettings,
   cadStats,
+  draw: drawRef.current,
   getModel: () => (cad ? { name: cad.metadata.name, bounds: cad.coreBounds } : null),
   getSystem: () => ({
     gpu: gpuName,
@@ -117,6 +126,7 @@ const benchmark = new BenchmarkRunner({
     resolution: [hud.canvas.clientWidth, hud.canvas.clientHeight],
     pixelRatio: gpu.pixelRatio,
     gpuTiming: perf.gpuTiming,
+    drawSubmission: drawRef.current.multiDraw ? 'multi-draw' : 'per-cell',
   }),
 })
 
@@ -138,6 +148,7 @@ levaRoot.render(
     topViewConfigRef={topViewConfigRef}
     boxViewRef={boxViewRef}
     pyramidViewRef={pyramidViewRef}
+    drawRef={drawRef}
     cadSettings={cadSettings}
     cadStats={cadStats}
   />,
@@ -170,6 +181,7 @@ const render = () => {
     boxesOnTop: boxViewRef.current.onTop,
     pyramidMip:
       benchmark.active || pyramidViewRef.current.mip < 0 ? null : pyramidViewRef.current.mip,
+    multiDraw: drawRef.current.multiDraw,
   })
   perf.markMainDone()
 

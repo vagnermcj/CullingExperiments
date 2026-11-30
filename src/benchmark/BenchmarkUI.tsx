@@ -1,11 +1,10 @@
 import './benchmark.css'
 import { useEffect, useMemo, useState, useSyncExternalStore } from 'react'
 import { CULLING_MODES, cullingConfig, type CullingMode } from '../cad/cullingHooks'
-import type { BenchmarkRunner } from './benchmarkRunner'
+import { BENCHMARK_DURATIONS, planSeconds, type BenchmarkRunner } from './benchmarkRunner'
 import { benchmarkStorage } from './storage'
 import type { BenchmarkMetric, BenchmarkRun, BenchmarkSummary } from './types'
 
-const DURATIONS = [30, 60, 120]
 const SERIES_COLORS = ['#5ec8ff', '#ffb347', '#7be495', '#d58bff', '#ff7b8a', '#f2e05b']
 
 const METRICS: { id: BenchmarkMetric; label: string }[] = [
@@ -21,7 +20,11 @@ const METRICS: { id: BenchmarkMetric; label: string }[] = [
   { id: 'pendingLoads', label: 'Pending loads' },
 ]
 
-const scenarioLabel = (mode: CullingMode) => CULLING_MODES.find((m) => m.id === mode)?.label ?? mode
+/** Scenarios that old saved runs may still hold, but that can no longer be run. */
+const RETIRED_SCENARIOS: Record<string, string> = { occlusion: 'Occlusion' }
+
+const scenarioLabel = (mode: string) =>
+  CULLING_MODES.find((m) => m.id === mode)?.label ?? RETIRED_SCENARIOS[mode] ?? mode
 const fixed = (n: number | null, digits = 1) => (n === null ? 'n/a' : n.toFixed(digits))
 const compact = (n: number) =>
   n >= 1e6 ? `${(n / 1e6).toFixed(2)} M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)} k` : n.toFixed(0)
@@ -195,6 +198,11 @@ const RunDetails = ({ run }: { run: BenchmarkRun }) => {
         <span>
           {run.durationSec}s{run.warmup ? ' · warm-up lap' : ''}
         </span>
+        {run.system.drawSubmission && (
+          <span>
+            {run.system.drawSubmission === 'multi-draw' ? 'multi-draw indirect' : 'draw per cell'}
+          </span>
+        )}
         <span>
           budget {(run.settings.triangleBudget / 1e6).toFixed(1)} M tris · {run.model.name}
         </span>
@@ -263,15 +271,23 @@ const Results = ({ runner, run }: { runner: BenchmarkRunner; run: BenchmarkRun }
 const History = ({ runs, onClose }: { runs: BenchmarkRun[]; onClose: () => void }) => {
   const [gpuFilter, setGpuFilter] = useState('')
   const [scenarioFilter, setScenarioFilter] = useState<'' | CullingMode>('')
+  const [batchFilter, setBatchFilter] = useState('')
   const [selected, setSelected] = useState<string[]>([])
   const [detail, setDetail] = useState<BenchmarkRun | null>(null)
   const [metric, setMetric] = useState<BenchmarkMetric>('frameMs')
 
   const gpus = useMemo(() => [...new Set(runs.map((r) => r.system.gpu))], [runs])
+  const batches = useMemo(
+    () => [
+      ...new Map(runs.flatMap((r) => (r.batch ? [[r.batch.id, r.batch.label]] : []))).entries(),
+    ],
+    [runs],
+  )
   const visible = runs.filter(
     (r) =>
       (!gpuFilter || r.system.gpu === gpuFilter) &&
-      (!scenarioFilter || r.scenario === scenarioFilter),
+      (!scenarioFilter || r.scenario === scenarioFilter) &&
+      (!batchFilter || r.batch?.id === batchFilter),
   )
   const compared = selected
     .map((id) => runs.find((r) => r.id === id))
@@ -341,6 +357,16 @@ const History = ({ runs, onClose }: { runs: BenchmarkRun[]; onClose: () => void 
                   </option>
                 ))}
               </select>
+              {batches.length > 0 && (
+                <select value={batchFilter} onChange={(e) => setBatchFilter(e.target.value)}>
+                  <option value="">All runs</option>
+                  {batches.map(([id, label]) => (
+                    <option key={id} value={id}>
+                      {label}
+                    </option>
+                  ))}
+                </select>
+              )}
               <span className="bench-hint">
                 Tick runs to compare them (up to {SERIES_COLORS.length}).
               </span>
@@ -426,6 +452,7 @@ export const BenchmarkUI = ({ runner }: { runner: BenchmarkRunner }) => {
   const [durationSec, setDurationSec] = useState(60)
   const [warmup, setWarmup] = useState(true)
   const [historyOpen, setHistoryOpen] = useState(false)
+  const megaPlan = useMemo(() => runner.megaPlan(warmup), [runner, warmup])
 
   const active = state.phase === 'warmup' || state.phase === 'settle' || state.phase === 'running'
 
@@ -449,8 +476,11 @@ export const BenchmarkUI = ({ runner }: { runner: BenchmarkRunner }) => {
     return (
       <div className="bench-hud">
         <div className="bench-hud-title">
+          {state.queue && `Mega ${state.queue.index + 1} / ${state.queue.total} · `}
           {phaseTitle[state.phase as keyof typeof phaseTitle]} ·{' '}
           {scenarioLabel(state.options?.scenario ?? 'none')}
+          {state.options?.multiDraw !== undefined &&
+            ` · ${state.options.multiDraw ? 'multi-draw' : 'draw per cell'}`}
           {running && state.options && (
             <span>
               {' '}
@@ -513,7 +543,7 @@ export const BenchmarkUI = ({ runner }: { runner: BenchmarkRunner }) => {
         <label>
           Duration
           <select value={durationSec} onChange={(e) => setDurationSec(Number(e.target.value))}>
-            {DURATIONS.map((d) => (
+            {BENCHMARK_DURATIONS.map((d) => (
               <option key={d} value={d}>
                 {d} s
               </option>
@@ -536,6 +566,21 @@ export const BenchmarkUI = ({ runner }: { runner: BenchmarkRunner }) => {
           </button>
           <button onClick={() => setHistoryOpen(true)}>History ({runs.length})</button>
         </div>
+        <div className="bench-actions">
+          <button
+            title="Every technique at every duration, with multi-draw on and off. Each run is saved to the history automatically; Esc cancels."
+            onClick={() => {
+              runner.clearNotice()
+              runner.startMega(warmup)
+            }}
+          >
+            Mega benchmark
+          </button>
+        </div>
+        <p className="bench-hint">
+          {megaPlan.length} runs, about {Math.ceil(planSeconds(megaPlan) / 60)} min, saved
+          automatically.
+        </p>
         {state.notice && <p className="bench-notice">{state.notice}</p>}
       </div>
       {historyOpen && <History runs={runs} onClose={() => setHistoryOpen(false)} />}

@@ -4,7 +4,7 @@ import hizShader from './shaders/hiz.wgsl?raw'
 import hizDebugShader from './shaders/hizDebug.wgsl?raw'
 import overlayShader from './shaders/overlay.wgsl?raw'
 import renderShader from './shaders/render.wgsl?raw'
-import { ARGS_BYTES, CellStore } from './cellStore'
+import { ARGS_BYTES, CellStore, SLOT_BLOCK } from './cellStore'
 import { DepthPyramid } from './depthPyramid'
 import { requestGpuDevice } from './device'
 import { PLANE_COUNT, extractFrustumPlanes } from './frustum'
@@ -41,7 +41,10 @@ export interface GpuFrameStats {
   visibleTriangles: number
   /** Cells that passed the frustum test and were then rejected by the occlusion test. */
   occludedDraws: number
-  /** Indirect draws encoded this frame: every resident cell, culled or not, once per render pass. */
+  /**
+   * Draw commands the CPU encoded this frame, over both render passes. One per resident cell (culled
+   * or not), or one per slot block with multi-draw.
+   */
   issuedDraws: number
   /** GPU milliseconds; null without `timestamp-query`. Cull and render add up both passes. */
   gpuMs: number | null
@@ -77,6 +80,17 @@ export interface RenderRequest {
   boxesOnTop: boolean
   /** Debug: build the depth pyramid and show this level of it over the main view; null for off. */
   pyramidMip: number | null
+  /** Submit each slot block with one multi-draw instead of one indirect draw per cell; ignored when unsupported. */
+  multiDraw: boolean
+}
+
+/** The experimental multi-draw call (see `device.ts`), missing from the WebGPU typings. */
+type MultiDrawPass = GPURenderPassEncoder & {
+  multiDrawIndexedIndirect(
+    indirectBuffer: GPUBuffer,
+    indirectOffset: number,
+    maxDrawCount: number,
+  ): void
 }
 
 type ShaderModules = Record<'render' | 'overlay' | 'cull' | 'hiz' | 'hizDebug', GPUShaderModule>
@@ -129,6 +143,8 @@ export class GpuRenderer {
     cells: 0,
   }
   readonly timestamps: boolean
+  /** Whether `RenderRequest.multiDraw` can be honoured on this device. */
+  readonly multiDrawSupported: boolean
   pixelRatio = 1
 
   private readonly canvas: HTMLCanvasElement
@@ -190,11 +206,13 @@ export class GpuRenderer {
     canvas: HTMLCanvasElement,
     device: GPUDevice,
     timestamps: boolean,
+    multiDraw: boolean,
     modules: ShaderModules,
   ) {
     this.canvas = canvas
     this.device = device
     this.timestamps = timestamps
+    this.multiDrawSupported = multiDraw
     const context = canvas.getContext('webgpu')
     if (!context) throw new Error('Could not create a WebGPU canvas context.')
     this.context = context
@@ -389,7 +407,7 @@ export class GpuRenderer {
     canvas: HTMLCanvasElement,
     onLost: (message: string) => void,
   ): Promise<GpuRenderer> {
-    const { device, timestamps } = await requestGpuDevice(onLost)
+    const { device, timestamps, multiDraw } = await requestGpuDevice(onLost)
     const module = (code: string, label: string) => device.createShaderModule({ label, code })
     const sources = {
       render: renderShader,
@@ -403,7 +421,7 @@ export class GpuRenderer {
       names.map((name) => [name, module(sources[name], `${name}.wgsl`)]),
     ) as ShaderModules
     await Promise.all(names.map((name) => checkShader(modules[name], `${name}.wgsl`)))
-    return new GpuRenderer(canvas, device, timestamps, modules)
+    return new GpuRenderer(canvas, device, timestamps, multiDraw, modules)
   }
 
   get size(): { width: number; height: number } {
@@ -454,6 +472,7 @@ export class GpuRenderer {
       boxesOnTop,
       pyramidMip,
     } = request
+    const multiDraw = request.multiDraw && this.multiDrawSupported
     if (!this.depthTexture || this.cullBindGroups.length === 0) return
 
     // The culling frustum follows the camera unless frozen.
@@ -510,7 +529,7 @@ export class GpuRenderer {
 
     // 3. Draw every resident cell with an indirect draw; culled ones have instanceCount 0.
     let main = this.beginMainPass(encoder, target, this.depthTexture, true, 2)
-    const issued = this.drawCells(main, this.mainBindGroup)
+    const issued = this.drawCells(main, this.mainBindGroup, multiDraw)
 
     // 4. Two-pass occlusion culling: the depth of pass 1 becomes the pyramid, the culling shader runs
     // again against it and rewrites the draw arguments, and pass 2 draws on top of pass 1.
@@ -519,7 +538,7 @@ export class GpuRenderer {
       this.pyramid.encode(encoder, this.stamps(4))
       this.encodeCull(encoder, PHASE_LATE, cellCount, 6)
       main = this.beginMainPass(encoder, target, this.depthTexture, false, 8)
-      this.drawCells(main, this.mainBindGroup)
+      this.drawCells(main, this.mainBindGroup, multiDraw)
     }
     if (boxPipeline) this.drawBoxes(main, this.mainBindGroup, boxPipeline, cellCount)
     main.end()
@@ -534,7 +553,7 @@ export class GpuRenderer {
     // passes the draw arguments only hold pass 2, so they are first rebuilt for "drawn by either pass".
     if (minimap) {
       if (twoPass) this.encodeCull(encoder, PHASE_RESOLVE, cellCount)
-      this.drawMinimap(encoder, target, boxPipeline, cellCount)
+      this.drawMinimap(encoder, target, boxPipeline, cellCount, multiDraw)
     }
 
     if (this.pendingCapture) this.encodeCapture(encoder, target)
@@ -558,7 +577,7 @@ export class GpuRenderer {
     if (staging >= 0) this.readBack(staging)
 
     this.stats.issuedDraws = issued * (twoPass ? 2 : 1)
-    this.stats.cells = issued
+    this.stats.cells = store.cellCount
     this.stats.gpuBytes =
       store.bytes +
       this.width * this.height * 4 * (this.minimapDepthTexture ? 2 : 1) +
@@ -657,21 +676,41 @@ export class GpuRenderer {
     })
   }
 
-  private drawCells(pass: GPURenderPassEncoder, bindGroup: GPUBindGroup): number {
+  /**
+   * Encodes the draws of every resident cell and returns how many draw commands that took. The buffers
+   * are bound once per geometry page; each cell's draw arguments point at its range inside them.
+   */
+  private drawCells(
+    pass: GPURenderPassEncoder,
+    bindGroup: GPUBindGroup,
+    multiDraw: boolean,
+  ): number {
     const { store } = this
     pass.setPipeline(this.renderPipeline)
     pass.setBindGroup(0, bindGroup)
     let issued = 0
-    const cells = store.cells
-    for (let slot = 0; slot < cells.length; slot++) {
-      const cell = cells[slot]
-      if (!cell) continue
-      pass.setVertexBuffer(0, cell.position)
-      pass.setVertexBuffer(1, cell.normal)
-      pass.setVertexBuffer(2, cell.color)
-      pass.setIndexBuffer(cell.index, 'uint32')
-      pass.drawIndexedIndirect(store.args, slot * ARGS_BYTES)
-      issued++
+    for (const page of store.pages) {
+      if (page.cells === 0) continue
+      pass.setVertexBuffer(0, page.position)
+      pass.setVertexBuffer(1, page.normal)
+      pass.setVertexBuffer(2, page.color)
+      pass.setIndexBuffer(page.index, 'uint32')
+      for (const block of page.blocks) {
+        const first = block * SLOT_BLOCK
+        const count = store.blockDraws(block)
+        if (multiDraw) {
+          // One command for the whole block: its draw arguments are contiguous, and the empty or culled
+          // slots in it are draws of zero indices or zero instances.
+          ;(pass as MultiDrawPass).multiDrawIndexedIndirect(store.args, first * ARGS_BYTES, count)
+          issued++
+          continue
+        }
+        for (let slot = first; slot < first + count; slot++) {
+          if (!store.isOccupied(slot)) continue
+          pass.drawIndexedIndirect(store.args, slot * ARGS_BYTES)
+          issued++
+        }
+      }
     }
     return issued
   }
@@ -693,6 +732,7 @@ export class GpuRenderer {
     target: GPUTexture,
     boxPipeline: GPURenderPipeline | null,
     cellCount: number,
+    multiDraw: boolean,
   ): void {
     this.minimapDepthTexture ??= this.createDepth('minimap depth')
     const size = Math.round(MINIMAP_SIZE * this.pixelRatio)
@@ -716,7 +756,7 @@ export class GpuRenderer {
     pass.setBindGroup(0, this.minimapBindGroup)
     pass.draw(3)
     // Same draw arguments as the main view: what the culling removed is not drawn here either.
-    this.drawCells(pass, this.minimapBindGroup)
+    this.drawCells(pass, this.minimapBindGroup, multiDraw)
     if (boxPipeline) this.drawBoxes(pass, this.minimapBindGroup, boxPipeline, cellCount)
     pass.setPipeline(this.linePipeline)
     pass.setBindGroup(0, this.minimapBindGroup)

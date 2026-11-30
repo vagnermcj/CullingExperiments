@@ -26,18 +26,21 @@ The CPU still chooses _what to load_ (the HLOD selection above, which has no fru
 CPU   camera -> cad.update() (selection flags) -> frustum planes -> uniforms
 GPU   1. clear the counters
       2. cull.wgsl compute: one thread per cell slot writes instanceCount = 0 or 1 into the cell's draw arguments
-      3. render pass: for every resident cell, drawIndexedIndirect(args, slot * 20)   (instanceCount 0 draws nothing)
+      3. render pass: per geometry page, bind its buffers once, then drawIndexedIndirect(args, slot * 20) for every
+         resident cell in it (instanceCount 0 draws nothing), or one multiDrawIndexedIndirect per slot block
       4. optional minimap pass: same arguments, seen from above, with the culling frustum outlined
       5. counters and timestamps are copied to a staging ring and read back a frame or two later
 ```
 
 - **Files:** `renderer.ts` (device, pipelines, the frame above), `cellStore.ts` (slots and the buffers below), `frustum.ts` (plane extraction), `shaders/cull.wgsl`, `shaders/render.wgsl`, `shaders/overlay.wgsl`.
 - **Per-slot buffers:** `boxes` (min/max of the cell's own geometry, 2 x `vec4f`), `selected` (`u32`, written by the CPU each frame), `args` (5 x `u32` in `drawIndexedIndirect` layout; the CPU writes `indexCount`, the compute shader writes `instanceCount`), plus 4 atomic `counters` (selected, visible, visible triangles).
+- **Geometry pages:** cells do not own buffers. `cellStore.ts` packs them into shared pages (three vertex buffers and one index buffer, about 64 MB together), each cell being a range reached through the `firstIndex` / `baseVertex` of its draw arguments. Slots are handed to pages in blocks of 256, so the draw arguments of a block are contiguous and belong to one page.
+- **Multi-draw indirect (optional):** when the device has Chromium's experimental `chromium-experimental-multi-draw-indirect` feature (needs the "Unsafe WebGPU Support" flag), each slot block is submitted with a single `multiDrawIndexedIndirect`, so the CPU encodes a few dozen commands instead of one per resident cell. The **Culling** folder has the toggle, and saved benchmark runs record which path was used.
 - **The test:** `frustum.ts` extracts the six planes from the view-projection matrix (Gribb and Hartmann; WebGPU depth range is 0..1, so the near plane is row 2). `cull.wgsl` tests the box by centre and extent: it is outside when, for some plane, `dot(n, centre) + d + dot(abs(n), extent) < 0`.
 - **Scenarios:** `cullingConfig.mode` turns the frustum test on for `frustum` and `frustum+occlusion`. Because the selection is the same either way, the image is identical with and without culling; only the cost changes.
 - **Where occlusion goes:** `cull.wgsl` has a reserved flag bit (`FLAG_OCCLUSION`) and a marked spot after the frustum test. The main pass already renders to a `depth32float` texture with `TEXTURE_BINDING` usage and without MSAA, so a depth pyramid can be built from it.
 - **Debugging:** the **Culling** folder has _freeze culling frustum_: culling keeps using the frustum of the moment you ticked it while the camera moves, so you can fly out and see what was cut. With the minimap on, you see the cut from above: it is drawn with the same culling results, so cells outside the yellow outline (the culling frustum) disappear. The **Culling** folder shows whether the frustum test is on; the technique itself is picked in the Benchmark panel, and `No technique` leaves culling off. The **Main view** folder shows draws visible/issued, the percentage culled and the GPU time of the culling pass.
-- **Not done yet:** one draw per cell is encoded on the CPU (no multi-draw-indirect in WebGPU), geometry is per-cell buffers rather than one shared arena, and the test is flat over the resident cells rather than hierarchical.
+- **Not done yet:** without the experimental multi-draw feature one draw per resident cell is still encoded on the CPU, the draw list is not compacted (culled cells stay in it as empty draws), and the test is flat over the resident cells rather than hierarchical.
 
 ## Benchmark (`src/benchmark/`)
 
@@ -47,7 +50,8 @@ A game-style benchmark: pick a technique and a duration in the **Benchmark** pan
 - **Results:** average FPS, 1% / 0.1% lows, frame-time percentiles, GPU time, CPU update/render time, triangles, draw calls, selected cells and resident memory, plus a chart of any of them over the run (including the GPU time of the culling pass). **Save** keeps the run (name it first), **Discard** throws it away.
 - **History:** every saved run is written as one JSON file to the repository's `benchmarks/` folder (`<date>_<time>_<scenario>_<id>.json`) by a small endpoint of the dev / preview server (`benchmark-files` in `vite.config.ts`), so runs can be committed and compared across machines. A static build has no server to write files and falls back to the browser's `localStorage`; runs found there are moved to the folder the next time the dev server is used. Each run is stored with the GPU, resolution and CAD settings it was measured with. Filter by technique or GPU, tick runs to overlay them on one chart, open one for its details, or delete it.
 - **GPU time** comes from WebGPU timestamp queries, so it is not capped by vsync like FPS is. It shows `n/a` where the browser does not support `timestamp-query`.
-- **Techniques:** the four scenarios (no technique, frustum, occlusion, frustum + occlusion) set `cullingConfig.mode` in `src/cad/cullingHooks.ts`. The frustum scenarios run the GPU frustum test; the occlusion part is not implemented yet, so `occlusion` behaves like `no technique` and `frustum+occlusion` like `frustum`. During a run the controls panel and minimap are hidden.
+- **Techniques:** the four scenarios (no technique, frustum on the CPU, frustum, frustum + occlusion) set `cullingConfig.mode` in `src/cad/cullingHooks.ts`. There is no occlusion-only scenario; runs of it saved earlier still show in the history. During a run the controls panel and minimap are hidden.
+- **Mega benchmark:** one click queues every technique at every duration (30, 60 and 120 s), each with multi-draw on and off (off only where the device lacks the feature): 24 runs, roughly 40 minutes with the warm-up laps. Each run is saved to the history as soon as it ends, labelled with its technique, duration and draw submission, and the history can be filtered to one mega benchmark. **Esc** cancels the rest of the queue (the finished runs stay saved); the technique and the multi-draw toggle go back to what they were.
 
 ## Requirements
 

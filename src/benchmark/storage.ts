@@ -28,11 +28,8 @@ const putFile = async (run: BenchmarkRun): Promise<boolean> => {
   }
 }
 
-/**
- * Saved runs, newest first. With the dev or preview server they are JSON files in the repository's
- * `benchmarks/` folder (one per run); a static build has no server to write them, so it falls back to
- * localStorage. `getSnapshot` is stable between changes (for useSyncExternalStore).
- */
+// Saved runs, newest first: JSON files in `benchmarks/` through the dev server, localStorage in a
+// static build. `getSnapshot` is stable between changes (useSyncExternalStore).
 class BenchmarkStorage {
   private runs: BenchmarkRun[] = newestFirst(readLocal())
   private listeners = new Set<() => void>()

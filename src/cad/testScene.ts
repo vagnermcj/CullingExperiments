@@ -21,6 +21,8 @@ export interface SceneModel {
   readonly metadata: { name: string }
   readonly coreBounds: THREE.Box3
   update(camera: THREE.PerspectiveCamera, viewportHeight: number): void
+  /** Drops everything that was streamed in, so it loads again from scratch; missing on static scenes. */
+  resetCache?(): void
 }
 
 type Vec3 = [number, number, number]
@@ -139,7 +141,7 @@ const buildWallScene = (): DecodedCell[] => {
   )
 
   // A grid of objects behind the wall (-z side). The grid is wider than the wall, so the outer
-  // columns stay visible from the front, and every fourth column is a tower taller than the wall.
+  // columns stay visible from the front.
   const columns = 15
   const rows = 8
   for (let row = 0; row < rows; row++) {
@@ -148,7 +150,7 @@ const buildWallScene = (): DecodedCell[] => {
       const x = (col - (columns - 1) / 2) * 4
       const z = -8 - row * 8
       const half = 0.6 + hash(id) * 0.8
-      const height = false ? WALL_HEIGHT + 4 + hash(id + 0.5) * 4 : 1.5 + hash(id + 0.5) * 5
+      const height = 1.5 + hash(id + 0.5) * 5
       const color = new THREE.Color().setHSL(hash(id + 0.25), 0.65, 0.5)
       cells.push(boxCell([x - half, 0, z - half], [x + half, height, z + half], color))
     }
@@ -164,11 +166,8 @@ const buildWallScene = (): DecodedCell[] => {
   return cells
 }
 
-/**
- * A small synthetic scene to validate occlusion culling: a wall with a window, objects behind it
- * and a few in front. Every box is one cell in the sink, always selected (there is no HLOD), so
- * what is drawn depends only on the GPU culling.
- */
+// Synthetic scene to validate occlusion culling: a wall with a window, boxes behind and in front.
+// Every box is an always-selected cell, so only the GPU culling decides what is drawn.
 export class WallTestScene implements SceneModel {
   readonly metadata = { name: 'Wall test scene' }
   readonly coreBounds = new THREE.Box3()

@@ -29,10 +29,8 @@ export const createCameras = (): Cameras => {
   return { camera, topCamera: createTopCamera() }
 }
 
-/**
- * Places the cameras around a model: the main camera outside the box on the +Z side looking at its
- * centre, the minimap camera above it. Returns the model's longest dimension (metres).
- */
+// Places the main camera on the +Z side of the model and the minimap camera above it. Returns the
+// model's longest dimension (m).
 export const frameModel = ({ camera, topCamera }: Cameras, bounds: THREE.Box3): number => {
   const size = bounds.getSize(new THREE.Vector3())
   const center = bounds.getCenter(new THREE.Vector3())

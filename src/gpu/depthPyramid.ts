@@ -10,13 +10,8 @@ interface PyramidLevel {
   bindGroup: GPUBindGroup
 }
 
-/**
- * Hierarchical depth buffer (Hi-Z): a mip chain built from the main depth buffer, where each texel holds
- * a conservative depth for the block of pixels it covers. Level 0 is half the size of the depth buffer.
- *
- * This class is only the plumbing (texture, views, one dispatch per level); the reduction itself is in
- * `shaders/hiz.wgsl`.
- */
+// Hi-Z: mip chain of conservative (max) depth, level 0 at half the depth buffer size. Plumbing only;
+// the reduction is in `shaders/hiz.wgsl`.
 export class DepthPyramid {
   private readonly device: GPUDevice
   private readonly reduceLayout: GPUBindGroupLayout
@@ -89,10 +84,6 @@ export class DepthPyramid {
     })
   }
 
-  get mipCount(): number {
-    return this.levels.length
-  }
-
   get bytes(): number {
     return this.totalBytes
   }
@@ -158,10 +149,7 @@ export class DepthPyramid {
     })
   }
 
-  /**
-   * Builds every level from the depth buffer given to `rebuild`. The depth buffer must not be an
-   * attachment at this point, so this goes between render passes.
-   */
+  /** Builds every level from the depth given to `rebuild`; call it between render passes. */
   encode(encoder: GPUCommandEncoder, timestampWrites?: GPUComputePassTimestampWrites): void {
     if (this.levels.length === 0) return
     // One pass is enough: each dispatch is its own usage scope, and level n - 1 (read) and level n

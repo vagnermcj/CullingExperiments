@@ -9,6 +9,14 @@ const SAMPLE_MS = 250
 // Smoothing factor for CPU and GPU timings.
 const EMA_ALPHA = 0.1
 
+/** FPS of the average of the worst `fraction` of frames. */
+export const lowFps = (sortedDescending: ArrayLike<number>, fraction: number) => {
+  const count = Math.max(1, Math.ceil(sortedDescending.length * fraction))
+  let total = 0
+  for (let i = 0; i < count; i++) total += sortedDescending[i]
+  return total > 0 ? (count * 1000) / total : 0
+}
+
 export interface PerfSnapshot {
   // Frame timing
   fps: number
@@ -19,9 +27,14 @@ export interface PerfSnapshot {
   // CPU timing per frame (ms, smoothed)
   updateMs: number
   renderMs: number
+  // Time between the frame's JS ending and the next frame starting, mostly waiting for the GPU (ms, smoothed)
+  waitMs: number
   // GPU time (ms, smoothed); 0 when timestamp queries are unsupported
   gpuMs: number
   cullGpuMs: number
+  /** GPU span of the whole command buffer, and GPU idle time before it (see GpuFrameStats). */
+  gpuFrameMs: number
+  gpuIdleMs: number
   // Draws that survived culling, and what the culling decided (GPU counters, a frame or two late)
   drawCalls: number
   triangles: number
@@ -41,8 +54,11 @@ export const createEmptySnapshot = (): PerfSnapshot => ({
   fps01Low: 0,
   updateMs: 0,
   renderMs: 0,
+  waitMs: 0,
   gpuMs: 0,
   cullGpuMs: 0,
+  gpuFrameMs: 0,
+  gpuIdleMs: 0,
   drawCalls: 0,
   triangles: 0,
   selectedDraws: 0,
@@ -58,10 +74,10 @@ export interface GpuStatsSource {
 }
 
 /**
- * Collects frame timing, GPU counters and memory usage.
- *
- * Usage per frame:
- *   perf.beginFrame(); ...update...; perf.markUpdateDone(); ...render...; perf.markMainDone(); perf.endFrame().
+ * Frame timing, GPU counters and memory. Per frame: beginFrame, markUpdateDone, markMainDone, endFrame,
+ * markLoopDone. A frame's time splits into update + render + post + wait: post is the JS after the
+ * submit (stats, benchmark bookkeeping), wait is the time until the next frame starts, which the frame
+ * loop spends waiting for `onSubmittedWorkDone`.
  */
 export class PerformanceMonitor {
   readonly snapshot: PerfSnapshot = createEmptySnapshot()
@@ -75,9 +91,19 @@ export class PerformanceMonitor {
     drawMs: number | null
     /** GPU time of the depth pyramid build; null when two-pass occlusion culling is off. */
     pyramidMs: number | null
+    /** GPU span of the frame's command buffer, and GPU idle time before it (see GpuFrameStats). */
+    gpuFrameMs: number | null
+    gpuIdleMs: number | null
+    /** Of the previous frame, the one `frameMs` ended: JS after the submit, and the wait after it. */
+    postMs: number
+    waitMs: number
   } = {
     updateMs: 0,
     renderMs: 0,
+    gpuFrameMs: null,
+    gpuIdleMs: null,
+    postMs: 0,
+    waitMs: 0,
     gpuMs: null,
     cullMs: null,
     drawMs: null,
@@ -93,6 +119,9 @@ export class PerformanceMonitor {
   private frameStart = 0
   private updateDone = 0
   private mainDone = 0
+  /** Previous frame: submit done, and its JS done (`markLoopDone`). */
+  private lastMainDone = 0
+  private lastLoopDone = 0
 
   private lastPublish = 0
 
@@ -114,6 +143,19 @@ export class PerformanceMonitor {
     }
     this.lastFrameStart = now
     this.frameStart = now
+    if (this.lastLoopDone > 0) {
+      this.latest.postMs = this.lastLoopDone - this.lastMainDone
+      this.latest.waitMs = now - this.lastLoopDone
+      const s = this.snapshot
+      s.waitMs =
+        s.waitMs === 0 ? this.latest.waitMs : s.waitMs + (this.latest.waitMs - s.waitMs) * EMA_ALPHA
+    }
+  }
+
+  /** Call when the frame's JS is done, right before the next frame is scheduled. */
+  markLoopDone(): void {
+    this.lastMainDone = this.mainDone
+    this.lastLoopDone = performance.now()
   }
 
   markUpdateDone(): void {
@@ -141,8 +183,12 @@ export class PerformanceMonitor {
     this.latest.cullMs = g.cullMs
     this.latest.drawMs = g.renderMs
     this.latest.pyramidMs = g.pyramidMs
+    this.latest.gpuFrameMs = g.gpuFrameMs
+    this.latest.gpuIdleMs = g.gpuIdleMs
     if (g.gpuMs !== null) s.gpuMs = smooth(s.gpuMs, g.gpuMs)
     if (g.cullMs !== null) s.cullGpuMs = smooth(s.cullGpuMs, g.cullMs)
+    if (g.gpuFrameMs !== null) s.gpuFrameMs = smooth(s.gpuFrameMs, g.gpuFrameMs)
+    if (g.gpuIdleMs !== null) s.gpuIdleMs = smooth(s.gpuIdleMs, g.gpuIdleMs)
 
     s.drawCalls = g.visibleDraws
     s.triangles = g.visibleTriangles
@@ -176,14 +222,8 @@ export class PerformanceMonitor {
 
     // Percentile lows over the full window: FPS of the average of the worst N% frames.
     const sorted = Array.from(this.frameTimes.subarray(0, n)).sort((a, b) => b - a)
-    const lowFps = (fraction: number) => {
-      const count = Math.max(1, Math.ceil(n * fraction))
-      let total = 0
-      for (let i = 0; i < count; i++) total += sorted[i]
-      return total > 0 ? (count * 1000) / total : 0
-    }
     s.worstFrameMs = sorted[0]
-    s.fps1Low = lowFps(0.01)
-    s.fps01Low = lowFps(0.001)
+    s.fps1Low = lowFps(sorted, 0.01)
+    s.fps01Low = lowFps(sorted, 0.001)
   }
 }

@@ -6,11 +6,8 @@ export interface GpuDevice {
   multiDraw: boolean
 }
 
-/**
- * Not in the WebGPU specification yet: Chromium exposes `multiDrawIndirect` / `multiDrawIndexedIndirect`
- * under this name, and only with the "Unsafe WebGPU Support" (or "WebGPU Developer Features") flag on.
- * https://developer.chrome.com/blog/new-in-webgpu-131
- */
+// Non-standard Chromium feature for multiDrawIndirect, behind the "Unsafe WebGPU Support" flag.
+// https://developer.chrome.com/blog/new-in-webgpu-131
 const MULTI_DRAW_FEATURE = 'chromium-experimental-multi-draw-indirect'
 
 export const requestGpuDevice = async (onLost: (message: string) => void): Promise<GpuDevice> => {

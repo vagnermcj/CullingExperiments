@@ -105,10 +105,7 @@ if (activeScene === 'wall') {
 let gpuName = 'Unknown GPU'
 void detectGpuName().then((name) => (gpuName = name))
 
-/**
- * Multi-draw is used whenever the device has it; the Culling tab can turn it off to compare, and the
- * mega benchmark flips it between runs.
- */
+/** Multi-draw is on when the device has it; the Culling tab and the mega benchmark can turn it off. */
 const drawRef = {
   current: { multiDraw: gpu.multiDrawSupported, supported: gpu.multiDrawSupported },
 }
@@ -120,6 +117,7 @@ const benchmark = new BenchmarkRunner({
   cadStats,
   draw: drawRef.current,
   getModel: () => (cad ? { name: cad.metadata.name, bounds: cad.coreBounds } : null),
+  resetCache: () => cad?.resetCache?.(),
   getSystem: () => ({
     gpu: gpuName,
     userAgent: navigator.userAgent,
@@ -189,14 +187,12 @@ const render = () => {
   benchmark.recordFrame(delta * 1000)
 
   stats.update()
+  perf.markLoopDone()
   scheduleFrame()
 }
 
-// Uncapped frame rate: requestAnimationFrame is locked to the display refresh, so the next frame
-// is started as soon as the GPU has finished this one instead. Waiting for the GPU (rather than
-// looping on a timer) keeps the frame time honest, since the CPU cannot queue frames faster than
-// they are rendered. The browser still presents at most one frame per refresh; the extra ones are
-// rendered and dropped. A hidden tab falls back to requestAnimationFrame, which pauses the loop.
+// Uncapped frame rate: the next frame starts when the GPU finishes this one rather than on rAF.
+// A hidden tab falls back to requestAnimationFrame, which pauses the loop.
 const scheduleFrame = () => {
   if (document.hidden) requestAnimationFrame(render)
   else void gpu.whenIdle().then(render, () => requestAnimationFrame(render))

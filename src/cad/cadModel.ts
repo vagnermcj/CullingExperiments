@@ -206,8 +206,9 @@ export class CadModel {
   private readonly scratchRange: TierRange = { offset: 0, size: 0 }
 
   private selected: CellState[] = []
-  private drawn: CellState[] = []
   private pending: FetchJob[] = []
+  /** Cancelled jobs stay in `pending` (aborted) until the next compaction, see `cancelLoad`. */
+  private pendingHasAborted = false
   private activeFetches = 0
   private failed = new Set<CellState>()
   private frame = 0
@@ -253,13 +254,24 @@ export class CadModel {
   update(camera: THREE.PerspectiveCamera, viewportHeight: number): void {
     if (!this.settings.frozen) this.select(camera, viewportHeight)
     this.sweepAbandoned()
+    this.compactPending()
+    this.refreshStats()
+  }
+
+  // Drops every resident cell and every queued or in-flight load; the next `update` streams from
+  // scratch. The benchmark calls it before each run, so no run inherits the cache of the one before.
+  resetCache(): void {
+    for (const state of this.states.values()) this.release(state)
+    this.states.clear()
+    this.failed.clear()
+    this.selected = []
+    this.pending.length = 0
+    this.pendingHasAborted = false
     this.refreshStats()
   }
 
   dispose(): void {
-    for (const state of this.states.values()) this.release(state)
-    this.states.clear()
-    this.pending.length = 0
+    this.resetCache()
     this.decoder.dispose()
   }
 
@@ -380,14 +392,13 @@ export class CadModel {
     }
 
     // The GPU culling pass draws the cells flagged here (minus what it culls).
-    for (const state of this.drawn) {
+    for (const state of this.selected) {
       if (state.selectedFrame !== frame && state.slot >= 0) this.sink.setSelected(state.slot, false)
     }
     for (const state of selected) {
       if (state.slot >= 0) this.sink.setSelected(state.slot, true)
       if (state.hasGeometry && !this.satisfies(state, state.wanted)) this.requestLoad(state)
     }
-    this.drawn = selected
     this.selected = selected
     this.stats.visitedCells = visited
     this.stats.selectedTriangles = used
@@ -423,15 +434,29 @@ export class CadModel {
     state.abort?.abort()
     state.abort = null
     state.loading = null
-    const queued = this.pending.findIndex((job) => job.state === state)
-    if (queued >= 0) this.pending.splice(queued, 1)
+    // Aborted queued jobs stay in the queue (removing them was quadratic with tens of thousands);
+    // `pump` skips them and `compactPending` drops them once per frame.
+    this.pendingHasAborted = true
+  }
+
+  /** Drops the cancelled jobs from the queue in one pass. */
+  private compactPending(): void {
+    if (!this.pendingHasAborted) return
+    this.pending = this.pending.filter((job) => !job.signal.aborted)
+    this.pendingHasAborted = false
   }
 
   private pump(): void {
     while (this.activeFetches < MAX_CONCURRENT_FETCHES && this.pending.length > 0) {
-      let best = 0
-      for (let i = 1; i < this.pending.length; i++) {
-        if (this.pending[i].state.priority > this.pending[best].state.priority) best = i
+      let best = -1
+      for (let i = 0; i < this.pending.length; i++) {
+        const job = this.pending[i]
+        if (job.signal.aborted) continue
+        if (best < 0 || job.state.priority > this.pending[best].state.priority) best = i
+      }
+      if (best < 0) {
+        this.compactPending() // only cancelled jobs were left
+        break
       }
       const [job] = this.pending.splice(best, 1)
       void this.run(job)

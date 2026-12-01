@@ -6,7 +6,7 @@ import type { CadSettings, CadStats } from './cad/types'
 import type { BoxView } from './gpu/renderer'
 import { activeScene, switchScene, type SceneId } from './cad/testScene'
 import {
-  CULLING_MODES,
+  cullingModeLabel,
   cullingConfig,
   usesCpuFrustum,
   usesFrustum,
@@ -121,7 +121,7 @@ const CadTab = ({ cadSettings }: Pick<ControlsPanelProps, 'cadSettings'>) => {
     maxResidentMB: {
       value: cadSettings.maxResidentMB,
       min: 200,
-      max: 6000,
+      max: 10000,
       step: 100,
       label: 'resident cap (MB)',
     },
@@ -142,7 +142,7 @@ const CadTab = ({ cadSettings }: Pick<ControlsPanelProps, 'cadSettings'>) => {
 }
 
 const techniqueLabel = () => {
-  const label = CULLING_MODES.find((m) => m.id === cullingConfig.mode)?.label ?? cullingConfig.mode
+  const label = cullingModeLabel(cullingConfig.mode)
   const frustum = usesFrustum(cullingConfig.mode)
     ? 'GPU'
     : usesCpuFrustum(cullingConfig.mode)
@@ -164,9 +164,8 @@ const CullingTab = ({ boxViewRef, pyramidViewRef, drawRef }: CullingTabProps) =>
       value: drawRef.current.multiDraw,
       label: drawRef.current.supported ? 'multi-draw indirect' : 'multi-draw (unsupported)',
       disabled: !drawRef.current.supported,
-      // Written here rather than in the effect below: the effect also runs when another value changes
-      // (the technique readout during a benchmark queue) and would put a stale checkbox back over the
-      // setting the benchmark just chose.
+      // Set here, not in the effect below: that effect also runs on other changes and would put a
+      // stale checkbox back over the benchmark's setting.
       onChange: (value: boolean) => {
         drawRef.current.multiDraw = value && drawRef.current.supported
       },
@@ -223,6 +222,9 @@ const PerfTab = ({ perfRef }: Pick<ControlsPanelProps, 'perfRef'>) => {
         fps: readout(),
         frameTime: readout(),
         gpuTime: readout(),
+        gpuFrame: readout(),
+        gpuIdle: readout(),
+        waitTime: readout(),
         fps1Low: readout(),
         fps01Low: readout(),
         worstFrame: readout(),
@@ -246,6 +248,9 @@ const PerfTab = ({ perfRef }: Pick<ControlsPanelProps, 'perfRef'>) => {
         fps: fps(p.fps),
         frameTime: ms(p.frameMs),
         gpuTime: p.gpuMs > 0 ? ms(p.gpuMs) : 'n/a',
+        gpuFrame: p.gpuFrameMs > 0 ? ms(p.gpuFrameMs) : 'n/a',
+        gpuIdle: p.gpuIdleMs > 0 ? ms(p.gpuIdleMs) : 'n/a',
+        waitTime: ms(p.waitMs),
         fps1Low: fps(p.fps1Low),
         fps01Low: fps(p.fps01Low),
         worstFrame: ms(p.worstFrameMs),

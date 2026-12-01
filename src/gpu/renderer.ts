@@ -29,7 +29,11 @@ const PHASE_LATE = 1
 const PHASE_RESOLVE = 2
 const PHASE_COUNT = 3
 // Timestamp pairs (begin, end): early cull, render pass 1, depth pyramid, late cull, render pass 2.
-const QUERY_COUNT = 10
+// Then two single stamps from empty compute passes at the very start and the very end of the frame's
+// command buffer, so the GPU time between and around the timed passes can be measured too.
+const QUERY_FRAME_BEGIN = 10
+const QUERY_FRAME_END = 11
+const QUERY_COUNT = 12
 // counters (4 x u32) then the timestamps (u64 each)
 const STAGING_COUNT = 3
 const STAGING_BYTES = 16 + QUERY_COUNT * 8
@@ -41,10 +45,7 @@ export interface GpuFrameStats {
   visibleTriangles: number
   /** Cells that passed the frustum test and were then rejected by the occlusion test. */
   occludedDraws: number
-  /**
-   * Draw commands the CPU encoded this frame, over both render passes. One per selected cell (culled
-   * or not), or one per slot block that holds a selected cell with multi-draw.
-   */
+  /** Draw commands encoded this frame over both passes: one per selected cell, or per slot block. */
   issuedDraws: number
   /** GPU milliseconds; null without `timestamp-query`. Cull and render add up both passes. */
   gpuMs: number | null
@@ -52,6 +53,18 @@ export interface GpuFrameStats {
   renderMs: number | null
   /** Depth pyramid build; null when two-pass occlusion culling is off. */
   pyramidMs: number | null
+  /**
+   * GPU time from the first to the last command of the frame's command buffer: the timed passes plus
+   * everything between them (counter clear, the indirect-draw validation passes Dawn inserts before
+   * each render pass, barriers and idle bubbles between dependent passes, the readback copies).
+   */
+  gpuFrameMs: number | null
+  /**
+   * GPU idle time between the end of the previous frame's command buffer and the start of this one:
+   * the GPU is waiting on the CPU side (JS, IPC to the GPU process, Dawn's command translation) or
+   * running the queued `writeBuffer` uploads. Null when the previous frame was not read back.
+   */
+  gpuIdleMs: number | null
   gpuBytes: number
   cells: number
 }
@@ -71,10 +84,7 @@ export interface RenderRequest {
   occlusionCulling: boolean
   /** Keep culling against the last frustum while the camera moves freely. */
   freezeCulling: boolean
-  /**
-   * Bounding-box overlay, coloured by what the culling did with the cell: green drawn, red culled
-   * (outside the frustum or occluded), grey not selected.
-   */
+  /** Bounding-box overlay: green drawn, red culled, grey not selected. */
   boxView: BoxView
   /** Draw the boxes through the geometry instead of depth-testing them against it. */
   boxesOnTop: boolean
@@ -100,6 +110,9 @@ const sRgb = (hex: number) => [
   ((hex >> 8) & 255) / 255,
   (hex & 255) / 255,
 ]
+
+const [clearR, clearG, clearB] = sRgb(BACKGROUND)
+const CLEAR_COLOR: GPUColor = { r: clearR, g: clearG, b: clearB, a: 1 }
 
 /** Frame uniform: viewProj, then the lighting constants of the old three.js scene. */
 const createFrameUniform = (): Float32Array => {
@@ -139,6 +152,8 @@ export class GpuRenderer {
     cullMs: null,
     renderMs: null,
     pyramidMs: null,
+    gpuFrameMs: null,
+    gpuIdleMs: null,
     gpuBytes: 0,
     cells: 0,
   }
@@ -181,6 +196,11 @@ export class GpuRenderer {
   private readonly stagingBusy: boolean[] = []
   /** Whether the frame copied into each staging buffer ran both passes (the late timestamps are valid). */
   private readonly stagingTwoPass: boolean[] = []
+  /** Frame number copied into each staging buffer, to pair a frame's start with the previous frame's end. */
+  private readonly stagingFrame: number[] = []
+  private frameNumber = 0
+  /** End timestamp (ns) of the last frame read back, and its frame number. */
+  private lastFrameEnd: { frame: number; ns: bigint } | null = null
 
   private depthTexture: GPUTexture | null = null
   private minimapDepthTexture: GPUTexture | null = null
@@ -400,6 +420,7 @@ export class GpuRenderer {
       )
       this.stagingBusy.push(false)
       this.stagingTwoPass.push(false)
+      this.stagingFrame.push(0)
     }
   }
 
@@ -522,6 +543,8 @@ export class GpuRenderer {
     const target = this.context.getCurrentTexture()
     const encoder = device.createCommandEncoder({ label: 'frame' })
     const staging = this.stagingBusy.indexOf(false)
+    this.frameNumber++
+    this.stampFrame(encoder, QUERY_FRAME_BEGIN)
 
     // 1. Reset the counters, 2. cull on the GPU: this is what decides which draws below do anything.
     encoder.clearBuffer(this.counters)
@@ -557,10 +580,12 @@ export class GpuRenderer {
     }
 
     if (this.pendingCapture) this.encodeCapture(encoder, target)
+    this.stampFrame(encoder, QUERY_FRAME_END)
 
     // 6. Counters and timestamps come back a frame or two later.
     if (staging >= 0) {
       this.stagingTwoPass[staging] = twoPass
+      this.stagingFrame[staging] = this.frameNumber
       encoder.copyBufferToBuffer(this.counters, 0, this.staging[staging], 0, 16)
       if (this.querySet && this.resolveBuffer) {
         encoder.resolveQuerySet(this.querySet, 0, QUERY_COUNT, this.resolveBuffer, 0)
@@ -607,11 +632,6 @@ export class GpuRenderer {
     })
   }
 
-  private clearColor(): GPUColor {
-    const [r, g, b] = sRgb(BACKGROUND)
-    return { r, g, b, a: 1 }
-  }
-
   private createDepth(label: string): GPUTexture {
     return this.device.createTexture({
       label,
@@ -629,6 +649,17 @@ export class GpuRenderer {
       beginningOfPassWriteIndex: index,
       endOfPassWriteIndex: index + 1,
     }
+  }
+
+  /** A single timestamp from an empty compute pass: marks the start or the end of the frame's work. */
+  private stampFrame(encoder: GPUCommandEncoder, index: number): void {
+    if (!this.querySet) return
+    encoder
+      .beginComputePass({
+        label: index === QUERY_FRAME_BEGIN ? 'frame begin stamp' : 'frame end stamp',
+        timestampWrites: { querySet: this.querySet, beginningOfPassWriteIndex: index },
+      })
+      .end()
   }
 
   /** One run of the culling shader over every slot. */
@@ -661,7 +692,7 @@ export class GpuRenderer {
       colorAttachments: [
         {
           view: target.createView(),
-          clearValue: this.clearColor(),
+          clearValue: CLEAR_COLOR,
           loadOp: first ? 'clear' : 'load',
           storeOp: 'store',
         },
@@ -676,14 +707,8 @@ export class GpuRenderer {
     })
   }
 
-  /**
-   * Encodes the draws of the selected cells and returns how many draw commands that took. Resident
-   * cells the HLOD selection does not want are never drawn (the culling shader zeroes them), and the
-   * CPU knows the selection, so they are not submitted at all: with a few thousand selected cells out
-   * of many thousand resident ones, that is most of the draw list, and two-pass occlusion culling
-   * submits the list twice. The buffers are bound once per geometry page; each cell's draw arguments
-   * point at its range inside them.
-   */
+  // Encodes the draws of the selected cells and returns the draw count. Unselected resident cells are
+  // skipped on the CPU (most of the list); buffers are bound once per geometry page.
   private drawCells(
     pass: GPURenderPassEncoder,
     bindGroup: GPUBindGroup,
@@ -851,6 +876,16 @@ export class GpuRenderer {
           s.renderMs = twoPass ? sum(ms(2), ms(8)) : ms(2)
           s.pyramidMs = twoPass ? ms(4) : null
           s.gpuMs = sum(s.cullMs, s.renderMs, s.pyramidMs ?? 0)
+          const begin = t[QUERY_FRAME_BEGIN]
+          const end = t[QUERY_FRAME_END]
+          s.gpuFrameMs = end >= begin && begin > 0n ? Number(end - begin) / 1e6 : null
+          const frame = this.stagingFrame[index]
+          const last = this.lastFrameEnd
+          s.gpuIdleMs =
+            last && last.frame === frame - 1 && begin >= last.ns && begin > 0n
+              ? Number(begin - last.ns) / 1e6
+              : null
+          this.lastFrameEnd = end > 0n ? { frame, ns: end } : null
         }
       })
       .catch(() => {

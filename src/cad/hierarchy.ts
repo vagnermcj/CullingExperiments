@@ -2,15 +2,11 @@ import type { Box3 } from 'three'
 import type { GeometryTier } from './types'
 
 /**
- * hierarchy.bin: one fixed-size record per octree cell, in BFS order.
- *
+ * hierarchy.bin: one record per octree cell, BFS order. Refinement is ADD (parents keep drawing).
  *   [0]  type u8 (0 leaf, 1 inner, 3 proxy)      [1]  childMask u8
  *   [2]  numTriangles u32                        [6]  byteOffset u64   (geometry.bin)
  *   [14] byteSize u64                            [22] bbox 6 x f32
  *   [46] lodOffset u64   [54] lodSize u32        [58] lod2Offset u64   [66] lod2Size u32
- *
- * Refinement is ADD: a parent keeps drawing its own geometry while its children add detail.
- * Records stay as bytes; nothing is allocated per cell.
  */
 const NODE_PROXY = 3
 const SIZE_WITH_LOD = 58
@@ -28,7 +24,6 @@ export class Hierarchy {
   readonly count: number
   /** Index of a cell's first child, -1 when it has none. Children are consecutive, one per set bit of childMask. */
   readonly firstChild: Int32Array
-  readonly parent: Int32Array
   private readonly view: DataView
   private readonly recordSize: number
 
@@ -37,7 +32,6 @@ export class Hierarchy {
     this.view = new DataView(buffer)
     this.count = Math.floor(buffer.byteLength / recordSize)
     this.firstChild = new Int32Array(this.count).fill(-1)
-    this.parent = new Int32Array(this.count).fill(-1)
     this.link()
   }
 
@@ -57,7 +51,6 @@ export class Hierarchy {
         if (!(mask & (1 << slot))) continue
         const child = next++
         if (this.firstChild[parent] < 0) this.firstChild[parent] = child
-        this.parent[child] = parent
         if (view.getUint8(child * recordSize) !== NODE_PROXY) queue[queued++] = child
       }
     }

@@ -15,14 +15,8 @@ const readBlocks = (buf: ArrayBuffer, view: DataView, offset: number): Uint8Arra
   return blocks
 }
 
-/**
- * cell-chunks-v2.2-quantized:
- *   [nVerts u32][nInds u32][bbox 6 x f32] then 5 meshopt blocks:
- *   positions u16 x4 (stride 8), normals i8 x4, colors u8 x4, featureIds u16 x2, indices u32.
- * Position: bmin + q / 65535 * (bmax - bmin). The feature-id block is skipped.
- *
- * `MeshoptDecoder.ready` must have settled before this is called.
- */
+// cell-chunks-v2.2-quantized: [nVerts u32][nInds u32][bbox 6 x f32] + 5 meshopt blocks: positions
+// u16x4, normals i8x4, colors u8x4, featureIds u16x2 (skipped), indices u32. Needs MeshoptDecoder.ready.
 export const decodeCell = (buf: ArrayBuffer): DecodedCell => {
   const view = new DataView(buf)
   const nVerts = view.getUint32(0, true)
@@ -77,14 +71,8 @@ export type ChunkFormat = keyof typeof CHUNK_FORMATS
 export const isChunkFormat = (format: string | undefined): format is ChunkFormat =>
   format !== undefined && Object.hasOwn(CHUNK_FORMATS, format)
 
-/**
- * cell-chunks-v2.3-quantized-deflate: a v2.2 chunk deflated whole, behind its inflated size.
- *
- *   [inflated size u32][raw deflate stream (no zlib header) of the v2.2 chunk]
- *
- * The hierarchy's offsets and sizes are the compressed ones. Inflated with the native
- * DecompressionStream, so no JS inflate library is needed.
- */
+// cell-chunks-v2.3-quantized-deflate: [inflated size u32][raw deflate of a v2.2 chunk], inflated with
+// the native DecompressionStream. The hierarchy's offsets and sizes are the compressed ones.
 export const inflateChunk = async (buf: ArrayBuffer): Promise<ArrayBuffer> => {
   const size = new DataView(buf).getUint32(0, true)
   const stream = new Blob([new Uint8Array(buf, 4)])
@@ -109,5 +97,3 @@ export const cellTransferList = (cell: DecodedCell): ArrayBuffer[] => [
   cell.colors.buffer as ArrayBuffer,
   cell.indices.buffer as ArrayBuffer,
 ]
-
-export { MeshoptDecoder }

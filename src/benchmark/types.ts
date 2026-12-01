@@ -40,6 +40,15 @@ export interface BenchmarkBin {
   pyramidMs?: number | null
   /** Draw commands the CPU encoded per frame, over both render passes. */
   issuedDraws?: number
+  // Where the frame time goes; missing in runs saved before it was recorded.
+  /** GPU span of the frame's whole command buffer (timed passes plus everything between them). */
+  gpuFrameMs?: number | null
+  /** GPU idle time between the previous frame's command buffer and this one. */
+  gpuIdleMs?: number | null
+  /** JS after the submit (stats, benchmark bookkeeping). */
+  postMs?: number
+  /** Time the frame loop waited for the GPU to finish before starting the next frame. */
+  waitMs?: number
 }
 
 export type BenchmarkMetric = keyof BenchmarkBin
@@ -72,6 +81,11 @@ export interface BenchmarkSummary {
   avgDrawGpuMs?: number | null
   avgPyramidGpuMs?: number | null
   avgIssuedDraws?: number
+  // Where the frame time goes; missing in runs saved before it was recorded.
+  avgGpuFrameMs?: number | null
+  avgGpuIdleMs?: number | null
+  avgPostMs?: number
+  avgWaitMs?: number
 }
 
 export interface SystemInfo {
@@ -80,10 +94,7 @@ export interface SystemInfo {
   resolution: [number, number]
   pixelRatio: number
   gpuTiming: boolean
-  /**
-   * How the draws were submitted: one indirect draw per selected cell, or one multi-draw per slot block.
-   * Missing in runs saved before the shared geometry pages (one indirect draw and four buffers per cell).
-   */
+  /** How draws were submitted (per cell or per slot block); missing in runs before geometry pages. */
   drawSubmission?: 'per-cell' | 'multi-draw'
 }
 
@@ -97,6 +108,8 @@ export interface BenchmarkRun {
   scenario: CullingMode
   durationSec: number
   warmup: boolean
+  /** The streaming cache was emptied before the run; missing in runs saved before that, which inherited the cache of the run before. */
+  cacheReset?: boolean
   system: SystemInfo
   model: { name: string; triangles: number; cells: number }
   settings: CadSettings
@@ -125,6 +138,10 @@ export interface FrameSample {
   drawMs: number | null
   pyramidMs: number | null
   issuedDraws: number
+  gpuFrameMs: number | null
+  gpuIdleMs: number | null
+  postMs: number
+  waitMs: number
 }
 
 export type BenchmarkPhase = 'idle' | 'warmup' | 'settle' | 'running' | 'finished'

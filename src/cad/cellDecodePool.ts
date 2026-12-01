@@ -5,7 +5,6 @@ import type { DecodedCell } from './types'
 interface Pending {
   resolve: (cell: DecodedCell) => void
   reject: (error: Error) => void
-  slot: number
 }
 
 /** Decodes cell chunks in one or two workers; falls back to the main thread if workers fail. */
@@ -43,7 +42,7 @@ export class CellDecodePool {
     const id = this.nextId++
     this.workers[slot].busy++
     return new Promise<DecodedCell>((resolve, reject) => {
-      this.pending.set(id, { resolve, reject, slot })
+      this.pending.set(id, { resolve, reject })
       this.workers[slot].worker.postMessage({ id, buf, deflated: this.deflated }, [buf])
     })
   }

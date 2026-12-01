@@ -10,6 +10,9 @@ export const CULLING_MODES: { id: CullingMode; label: string }[] = [
   { id: 'frustum+occlusion', label: 'Frustum + occlusion' },
 ]
 
+export const cullingModeLabel = (mode: string): string =>
+  CULLING_MODES.find((m) => m.id === mode)?.label ?? mode
+
 /** The active scenario (set from the benchmark panel) and the debug freeze of the culling frustum. */
 export const cullingConfig: { mode: CullingMode; freeze: boolean } = {
   mode: 'frustum',
@@ -24,9 +27,8 @@ export const usesOcclusion = (mode: CullingMode): boolean => mode === 'frustum+o
 /** The frustum test runs on the CPU, during the HLOD traversal (the GPU test is off in this mode). */
 export const usesCpuFrustum = (mode: CullingMode): boolean => mode === 'cpu-frustum'
 
-// CPU baseline: hierarchical view frustum culling over the HLOD octree (RTR4 19.4). The planes and the
-// box / plane test are the same as in `cull.wgsl`, so the CPU and GPU scenarios differ only in where the
-// test runs and in what it prunes: here one test drops a whole subtree, before it is selected or loaded.
+// CPU baseline: hierarchical frustum culling over the HLOD octree (RTR4 19.4), same test as cull.wgsl,
+// but one test drops a whole subtree before it is selected or loaded.
 
 const viewProjection = new Matrix4()
 const planes = new Float32Array(PLANE_COUNT * 4)
@@ -48,10 +50,7 @@ export const beginFrame = (camera: PerspectiveCamera): void => {
   }
 }
 
-/**
- * Asked for every candidate cell during traversal, with the cell's subtree bounds (it already
- * encloses all descendants). Returning false drops the cell and everything below it.
- */
+/** Called per candidate cell with its subtree bounds; false drops the cell and its subtree. */
 export const isCellVisible = (box: Box3): boolean => {
   if (!cpuFrustum) return true
 

@@ -1,13 +1,13 @@
 import type { CellSink, DecodedCell } from '../cad/types'
 
-export const MAX_SLOTS = 32768
+// Max resident cells. Small cells run out of slots long before `maxResidentMB`; per-slot tables
+// cost 60 bytes, so 512 Ki slots is about 30 MB.
+export const MAX_SLOTS = 524288
 /** drawIndexedIndirect arguments: indexCount, instanceCount, firstIndex, baseVertex, firstInstance. */
 export const ARGS_U32 = 5
 export const ARGS_BYTES = ARGS_U32 * 4
-/**
- * Slots are handed to the geometry pages in blocks of this many. Every slot of a block belongs to the
- * same page, so the block's draw arguments are contiguous in `args` and one multi-draw covers them.
- */
+// Slots go to geometry pages in blocks of this size, so a block's draw arguments are contiguous and
+// one multi-draw covers them.
 export const SLOT_BLOCK = 256
 
 const BLOCK_COUNT = MAX_SLOTS / SLOT_BLOCK
@@ -81,10 +81,7 @@ class RangeAllocator {
   }
 }
 
-/**
- * Vertex and index buffers shared by many cells. A cell is a range of each, reached through the
- * `firstIndex` / `baseVertex` of its draw arguments, so the buffers are bound once per page.
- */
+/** Vertex / index buffers shared by many cells; a cell is a range reached via firstIndex / baseVertex. */
 export interface GeometryPage {
   readonly position: GPUBuffer
   readonly normal: GPUBuffer
@@ -110,10 +107,7 @@ interface StoredCell {
   indexCount: number
 }
 
-/**
- * Resident cells on the GPU. The geometry lives in shared pages; each cell also has a slot, and the
- * per-slot tables (box, selected flag, draw arguments) are what the culling compute shader reads and writes.
- */
+/** Resident cells on the GPU: geometry in shared pages, plus per-slot tables read by the cull shader. */
 export class CellStore implements CellSink {
   readonly boxes: GPUBuffer
   readonly selectedBuffer: GPUBuffer
@@ -197,12 +191,8 @@ export class CellStore implements CellSink {
     return this.pageList
   }
 
-  /**
-   * The slots of the block that hold the selected cells, as of the last `flush`: the first one and how
-   * many slots there are up to the last one (0 when the block has none). Only selected cells can be
-   * drawn, so this is all a render pass has to submit; the slots in between that are not selected are
-   * draws of zero instances.
-   */
+  // Selected slots of the block as of the last `flush`: the first one and the count up to the last
+  // (0 if none). Unselected slots in between are zero-instance draws.
   selectedFirst(block: number): number {
     return block * SLOT_BLOCK + this.blockSelectedFirst[block]
   }

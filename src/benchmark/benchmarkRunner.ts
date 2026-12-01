@@ -1,7 +1,12 @@
 import * as THREE from 'three'
 import type { CadSettings, CadStats } from '../cad/types'
-import { CULLING_MODES, cullingConfig, type CullingMode } from '../cad/cullingHooks'
-import type { PerformanceMonitor } from '../performance'
+import {
+  CULLING_MODES,
+  cullingConfig,
+  cullingModeLabel,
+  type CullingMode,
+} from '../cad/cullingHooks'
+import { lowFps, type PerformanceMonitor } from '../performance'
 import { createBenchmarkPath, type BenchmarkPath } from './cameraPath'
 import { benchmarkStorage } from './storage'
 import type {
@@ -16,8 +21,9 @@ import type {
 } from './types'
 
 const BIN_COUNT = 240
-/** The warm-up lap is flown this much faster than the recorded one. */
-const WARMUP_SPEEDUP = 3
+// Warm-up lap speed relative to the recorded one. 1 = same speed: every run starts from an empty
+// cache, and a faster lap would outrun the streaming and leave the recorded lap more to load.
+const WARMUP_SPEEDUP = 1
 const MIN_WARMUP_SEC = 8
 const SETTLE_STABLE_SEC = 1
 const SETTLE_MAX_SEC = 10
@@ -27,25 +33,25 @@ const SKIP_FRAMES_AFTER_START = 2
 const NOTIFY_MS = 100
 const MB = 2 ** 20
 
-export const BENCHMARK_DURATIONS = [30, 60, 120]
+// Duration of the recorded lap. The path is fixed, so this sets the camera speed: runs of
+// different durations are not comparable.
+export const BENCHMARK_DURATION_SEC = 60
 
 const warmupLapSec = (durationSec: number) => Math.max(MIN_WARMUP_SEC, durationSec / WARMUP_SPEEDUP)
 
-const scenarioLabel = (mode: CullingMode) => CULLING_MODES.find((m) => m.id === mode)?.label ?? mode
+export const submissionLabel = (multiDraw: boolean) => (multiDraw ? 'multi-draw' : 'draw per cell')
 
-const submissionLabel = (multiDraw: boolean) => (multiDraw ? 'multi-draw' : 'draw per cell')
-
-/**
- * The runs of a mega benchmark: every duration, for every technique, with multi-draw on and off
- * (off only when the device lacks it). The two submissions of a technique run back to back, so the
- * pair that is compared most directly sees the same thermal state.
- */
+// Mega benchmark runs: every technique with multi-draw on and off, each pair back to back so both
+// see the same thermal state.
 const megaBenchmarkPlan = (multiDrawSupported: boolean, warmup: boolean): BenchmarkOptions[] => {
   const submissions = multiDrawSupported ? [true, false] : [false]
-  return BENCHMARK_DURATIONS.flatMap((durationSec) =>
-    CULLING_MODES.flatMap((mode) =>
-      submissions.map((multiDraw) => ({ scenario: mode.id, durationSec, warmup, multiDraw })),
-    ),
+  return CULLING_MODES.flatMap((mode) =>
+    submissions.map((multiDraw) => ({
+      scenario: mode.id,
+      durationSec: BENCHMARK_DURATION_SEC,
+      warmup,
+      multiDraw,
+    })),
   )
 }
 
@@ -79,6 +85,8 @@ export interface BenchmarkDeps {
   draw: { multiDraw: boolean; supported: boolean }
   /** Null until the model has loaded. */
   getModel: () => { name: string; bounds: THREE.Box3 } | null
+  /** Empties the streaming cache (resident cells and pending loads); a no-op on static scenes. */
+  resetCache: () => void
   getSystem: () => SystemInfo
 }
 
@@ -99,14 +107,6 @@ const percentile = (sortedAscending: number[], fraction: number) =>
   sortedAscending.length === 0
     ? 0
     : sortedAscending[Math.floor(fraction * (sortedAscending.length - 1))]
-
-/** FPS of the average of the worst `fraction` of frames. */
-const lowFps = (sortedDescending: number[], fraction: number) => {
-  const count = Math.max(1, Math.ceil(sortedDescending.length * fraction))
-  let total = 0
-  for (let i = 0; i < count; i++) total += sortedDescending[i]
-  return total > 0 ? (count * 1000) / total : 0
-}
 
 export class BenchmarkRunner {
   private current: BenchmarkState = {
@@ -166,10 +166,7 @@ export class BenchmarkRunner {
     return megaBenchmarkPlan(this.deps.draw.supported, warmup)
   }
 
-  /**
-   * Runs every technique at every duration, with multi-draw on and off, one after the other. Each
-   * run is saved to the history as soon as it ends, so nobody has to sit through the results screens.
-   */
+  /** Runs every technique with multi-draw on and off, saving each run to the history as it ends. */
   startMega(warmup: boolean): boolean {
     const { draw } = this.deps
     const jobs = this.megaPlan(warmup)
@@ -256,7 +253,7 @@ export class BenchmarkRunner {
       triangles: snapshot.triangles,
       drawCalls: snapshot.drawCalls,
       selectedCells: cadStats.selectedCells,
-      residentMB: cadStats.residentBytes / 2 / MB,
+      residentMB: cadStats.residentBytes / MB,
       pendingLoads: cadStats.pendingLoads,
       residentCells: cadStats.residentCells,
       failedLoads: cadStats.failedLoads,
@@ -265,6 +262,10 @@ export class BenchmarkRunner {
       drawMs: perf.latest.drawMs,
       pyramidMs: perf.latest.pyramidMs,
       issuedDraws: snapshot.issuedDraws,
+      gpuFrameMs: perf.latest.gpuFrameMs,
+      gpuIdleMs: perf.latest.gpuIdleMs,
+      postMs: perf.latest.postMs,
+      waitMs: perf.latest.waitMs,
     }
     this.lastInstalled = cadStats.installedLoads
     this.lastCancelled = cadStats.cancelledLoads
@@ -324,6 +325,9 @@ export class BenchmarkRunner {
     cullingConfig.mode = options.scenario
     if (options.multiDraw !== undefined) draw.multiDraw = options.multiDraw && draw.supported
     cadSettings.frozen = false
+    // Every run starts from the same streaming state: otherwise the cache grows over a batch and the
+    // later runs pay for evictions (and a larger store) that the first ones never see.
+    this.deps.resetCache()
     this.samples = []
     this.enter(options.warmup ? 'warmup' : 'settle', {
       options,
@@ -435,12 +439,13 @@ export class BenchmarkRunner {
     const frameTimes = samples.map((s) => s.sample.frameMs)
     const ascending = [...frameTimes].sort((a, b) => a - b)
     const descending = [...ascending].reverse()
-    const gpu = samples.map((s) => s.sample.gpuMs).filter((v): v is number => v !== null)
-    const cull = samples.map((s) => s.sample.cullMs).filter((v): v is number => v !== null)
-    const draw = samples.map((s) => s.sample.drawMs).filter((v): v is number => v !== null)
-    const pyramid = samples.map((s) => s.sample.pyramidMs).filter((v): v is number => v !== null)
     const total = frameTimes.reduce((a, b) => a + b, 0)
     const col = (pick: (s: FrameSample) => number) => samples.map((s) => pick(s.sample))
+    // Mean of a timing that may be missing (no timestamp queries), null when it always is.
+    const meanOf = (pick: (s: FrameSample) => number | null) => {
+      const values = samples.map((s) => pick(s.sample)).filter((v): v is number => v !== null)
+      return values.length > 0 ? mean(values) : null
+    }
 
     const summary: BenchmarkSummary = {
       frames: samples.length,
@@ -455,8 +460,8 @@ export class BenchmarkRunner {
       maxFrameMs: ascending[ascending.length - 1],
       avgUpdateMs: mean(col((s) => s.updateMs)),
       avgRenderMs: mean(col((s) => s.renderMs)),
-      avgGpuMs: gpu.length > 0 ? mean(gpu) : null,
-      avgCullGpuMs: cull.length > 0 ? mean(cull) : null,
+      avgGpuMs: meanOf((s) => s.gpuMs),
+      avgCullGpuMs: meanOf((s) => s.cullMs),
       avgTriangles: mean(col((s) => s.triangles)),
       avgDrawCalls: mean(col((s) => s.drawCalls)),
       avgSelectedCells: mean(col((s) => s.selectedCells)),
@@ -465,12 +470,16 @@ export class BenchmarkRunner {
       maxFailedLoads: Math.max(...col((s) => s.failedLoads)),
       totalInstalls: col((s) => s.installs).reduce((a, b) => a + b, 0),
       totalCancels: col((s) => s.cancels).reduce((a, b) => a + b, 0),
-      avgDrawGpuMs: draw.length > 0 ? mean(draw) : null,
-      avgPyramidGpuMs: pyramid.length > 0 ? mean(pyramid) : null,
+      avgDrawGpuMs: meanOf((s) => s.drawMs),
+      avgPyramidGpuMs: meanOf((s) => s.pyramidMs),
       avgIssuedDraws: mean(col((s) => s.issuedDraws)),
+      avgGpuFrameMs: meanOf((s) => s.gpuFrameMs),
+      avgGpuIdleMs: meanOf((s) => s.gpuIdleMs),
+      avgPostMs: mean(col((s) => s.postMs)),
+      avgWaitMs: mean(col((s) => s.waitMs)),
     }
 
-    const technique = scenarioLabel(options.scenario)
+    const technique = cullingModeLabel(options.scenario)
     const createdAt = Date.now()
     const batch = this.queue?.batch
     return {
@@ -478,12 +487,13 @@ export class BenchmarkRunner {
       createdAt,
       // Queued runs are told apart by what varies inside the batch, not by the time they ran.
       label: batch
-        ? `${technique} · ${options.durationSec}s · ${submissionLabel(this.deps.draw.multiDraw)}`
+        ? `${technique} · ${submissionLabel(this.deps.draw.multiDraw)}`
         : `${technique} ${new Date(createdAt).toLocaleString()}`,
       ...(batch ? { batch } : {}),
       scenario: options.scenario,
       durationSec: options.durationSec,
       warmup: options.warmup,
+      cacheReset: true,
       system: this.deps.getSystem(),
       model: {
         name: model.name,
@@ -504,6 +514,8 @@ export class BenchmarkRunner {
       cullN: number
       drawN: number
       pyramidN: number
+      frameN: number
+      idleN: number
       bin: BenchmarkBin
     }
     const accs: Acc[] = Array.from({ length: BIN_COUNT }, () => ({
@@ -512,6 +524,8 @@ export class BenchmarkRunner {
       cullN: 0,
       drawN: 0,
       pyramidN: 0,
+      frameN: 0,
+      idleN: 0,
       bin: {
         frameMs: 0,
         frameMsMax: 0,
@@ -531,6 +545,10 @@ export class BenchmarkRunner {
         drawMs: 0,
         pyramidMs: 0,
         issuedDraws: 0,
+        gpuFrameMs: 0,
+        gpuIdleMs: 0,
+        postMs: 0,
+        waitMs: 0,
       },
     }))
 
@@ -569,11 +587,21 @@ export class BenchmarkRunner {
         acc.pyramidN++
       }
       b.issuedDraws = (b.issuedDraws ?? 0) + sample.issuedDraws
+      if (sample.gpuFrameMs !== null) {
+        b.gpuFrameMs = (b.gpuFrameMs ?? 0) + sample.gpuFrameMs
+        acc.frameN++
+      }
+      if (sample.gpuIdleMs !== null) {
+        b.gpuIdleMs = (b.gpuIdleMs ?? 0) + sample.gpuIdleMs
+        acc.idleN++
+      }
+      b.postMs = (b.postMs ?? 0) + sample.postMs
+      b.waitMs = (b.waitMs ?? 0) + sample.waitMs
     }
 
     // A bin that caught no frame (a long hitch) repeats the previous one, so charts stay continuous.
     const bins: BenchmarkBin[] = []
-    for (const { n, gpuN, cullN, drawN, pyramidN, bin } of accs) {
+    for (const { n, gpuN, cullN, drawN, pyramidN, frameN, idleN, bin } of accs) {
       if (n === 0) {
         // Nothing was counted in it, though: the per-slice counts stay zero.
         bins.push(
@@ -602,6 +630,10 @@ export class BenchmarkRunner {
         pyramidMs:
           pyramidN > 0 ? Math.round(((bin.pyramidMs ?? 0) / pyramidN) * 1000) / 1000 : null,
         issuedDraws: Math.round((bin.issuedDraws ?? 0) / n),
+        gpuFrameMs: frameN > 0 ? round((bin.gpuFrameMs ?? 0) / frameN) : null,
+        gpuIdleMs: idleN > 0 ? round((bin.gpuIdleMs ?? 0) / idleN) : null,
+        postMs: round((bin.postMs ?? 0) / n),
+        waitMs: round((bin.waitMs ?? 0) / n),
       })
     }
     return bins

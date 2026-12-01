@@ -1,7 +1,17 @@
 import './benchmark.css'
 import { useEffect, useMemo, useState, useSyncExternalStore } from 'react'
-import { CULLING_MODES, cullingConfig, type CullingMode } from '../cad/cullingHooks'
-import { BENCHMARK_DURATIONS, planSeconds, type BenchmarkRunner } from './benchmarkRunner'
+import {
+  CULLING_MODES,
+  cullingConfig,
+  cullingModeLabel,
+  type CullingMode,
+} from '../cad/cullingHooks'
+import {
+  BENCHMARK_DURATION_SEC,
+  planSeconds,
+  submissionLabel,
+  type BenchmarkRunner,
+} from './benchmarkRunner'
 import { benchmarkStorage } from './storage'
 import type { BenchmarkMetric, BenchmarkRun, BenchmarkSummary } from './types'
 
@@ -13,8 +23,12 @@ const METRICS: { id: BenchmarkMetric; label: string }[] = [
   { id: 'cullMs', label: 'GPU culling pass (ms)' },
   { id: 'drawMs', label: 'GPU render passes (ms)' },
   { id: 'pyramidMs', label: 'GPU depth pyramid (ms)' },
+  { id: 'gpuFrameMs', label: 'GPU frame span (ms)' },
+  { id: 'gpuIdleMs', label: 'GPU idle between frames (ms)' },
   { id: 'updateMs', label: 'CPU update (ms)' },
   { id: 'renderMs', label: 'CPU render (ms)' },
+  { id: 'postMs', label: 'CPU after submit (ms)' },
+  { id: 'waitMs', label: 'CPU waiting for GPU (ms)' },
   { id: 'triangles', label: 'Triangles' },
   { id: 'drawCalls', label: 'Draw calls' },
   { id: 'issuedDraws', label: 'Draw commands issued' },
@@ -30,8 +44,7 @@ const METRICS: { id: BenchmarkMetric; label: string }[] = [
 /** Scenarios that old saved runs may still hold, but that can no longer be run. */
 const RETIRED_SCENARIOS: Record<string, string> = { occlusion: 'Occlusion' }
 
-const scenarioLabel = (mode: string) =>
-  CULLING_MODES.find((m) => m.id === mode)?.label ?? RETIRED_SCENARIOS[mode] ?? mode
+const scenarioLabel = (mode: string) => RETIRED_SCENARIOS[mode] ?? cullingModeLabel(mode)
 const fixed = (n: number | null, digits = 1) => (n === null ? 'n/a' : n.toFixed(digits))
 const compact = (n: number) =>
   n >= 1e6 ? `${(n / 1e6).toFixed(2)} M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)} k` : n.toFixed(0)
@@ -55,8 +68,22 @@ const SUMMARY_ROWS: { label: string; value: (s: BenchmarkSummary) => string }[] 
     value: (s) => (s.avgCullGpuMs == null ? 'n/a' : `${fixed(s.avgCullGpuMs, 3)} ms`),
   },
   {
+    label: 'GPU frame span / idle',
+    value: (s) =>
+      s.avgGpuFrameMs == null
+        ? 'n/a'
+        : `${fixed(s.avgGpuFrameMs, 2)} / ${fixed(s.avgGpuIdleMs ?? null, 2)} ms`,
+  },
+  {
     label: 'CPU update / render',
     value: (s) => `${fixed(s.avgUpdateMs, 2)} / ${fixed(s.avgRenderMs, 2)} ms`,
+  },
+  {
+    label: 'CPU after submit / wait',
+    value: (s) =>
+      s.avgWaitMs === undefined
+        ? 'n/a'
+        : `${fixed(s.avgPostMs ?? null, 2)} / ${fixed(s.avgWaitMs, 2)} ms`,
   },
   {
     label: 'Triangles / draw calls',
@@ -204,6 +231,7 @@ const RunDetails = ({ run }: { run: BenchmarkRun }) => {
         </span>
         <span>
           {run.durationSec}s{run.warmup ? ' · warm-up lap' : ''}
+          {run.cacheReset ? ' · cache reset' : ''}
         </span>
         {run.system.drawSubmission && (
           <span>
@@ -224,7 +252,7 @@ const RunDetails = ({ run }: { run: BenchmarkRun }) => {
           <small>1% low</small>
         </div>
         <div>
-          <b>{s.avgGpuMs === null ? 'n/a' : fixed(s.avgGpuMs, 2)}</b>
+          <b>{fixed(s.avgGpuMs, 2)}</b>
           <small>GPU ms</small>
         </div>
         <div>
@@ -329,7 +357,7 @@ const History = ({ runs, onClose }: { runs: BenchmarkRun[]; onClose: () => void 
     )
   }
 
-  const durationSec = compared[0]?.durationSec ?? 60
+  const durationSec = compared[0]?.durationSec ?? BENCHMARK_DURATION_SEC
   const series: ChartSeries[] = compared.map((run, i) => ({
     label: run.label,
     color: SERIES_COLORS[i % SERIES_COLORS.length],
@@ -419,9 +447,7 @@ const History = ({ runs, onClose }: { runs: BenchmarkRun[]; onClose: () => void 
                       <td className="gpu">{run.system.gpu}</td>
                       <td>{fixed(run.summary.avgFps)}</td>
                       <td>{fixed(run.summary.fps1Low)}</td>
-                      <td>
-                        {run.summary.avgGpuMs === null ? 'n/a' : fixed(run.summary.avgGpuMs, 2)}
-                      </td>
+                      <td>{fixed(run.summary.avgGpuMs, 2)}</td>
                       <td>{fixed(run.summary.p99FrameMs, 1)}</td>
                     </tr>
                   ))}
@@ -456,7 +482,6 @@ export const BenchmarkUI = ({ runner }: { runner: BenchmarkRunner }) => {
   const state = useSyncExternalStore(runner.subscribe, runner.getSnapshot)
   const runs = useSyncExternalStore(benchmarkStorage.subscribe, benchmarkStorage.getSnapshot)
   const [scenario, setScenario] = useState<CullingMode>(cullingConfig.mode)
-  const [durationSec, setDurationSec] = useState(60)
   const [warmup, setWarmup] = useState(true)
   const [historyOpen, setHistoryOpen] = useState(false)
   const megaPlan = useMemo(() => runner.megaPlan(warmup), [runner, warmup])
@@ -487,7 +512,7 @@ export const BenchmarkUI = ({ runner }: { runner: BenchmarkRunner }) => {
           {phaseTitle[state.phase as keyof typeof phaseTitle]} ·{' '}
           {scenarioLabel(state.options?.scenario ?? 'none')}
           {state.options?.multiDraw !== undefined &&
-            ` · ${state.options.multiDraw ? 'multi-draw' : 'draw per cell'}`}
+            ` · ${submissionLabel(state.options.multiDraw)}`}
           {running && state.options && (
             <span>
               {' '}
@@ -506,7 +531,7 @@ export const BenchmarkUI = ({ runner }: { runner: BenchmarkRunner }) => {
             <b>{live.frameMs.toFixed(1)}</b> ms
           </span>
           <span>
-            <b>{live.gpuMs === null ? 'n/a' : live.gpuMs.toFixed(1)}</b> GPU ms
+            <b>{fixed(live.gpuMs)}</b> GPU ms
           </span>
           <span>
             <b>{compact(live.triangles)}</b> tris
@@ -547,16 +572,6 @@ export const BenchmarkUI = ({ runner }: { runner: BenchmarkRunner }) => {
             ))}
           </select>
         </label>
-        <label>
-          Duration
-          <select value={durationSec} onChange={(e) => setDurationSec(Number(e.target.value))}>
-            {BENCHMARK_DURATIONS.map((d) => (
-              <option key={d} value={d}>
-                {d} s
-              </option>
-            ))}
-          </select>
-        </label>
         <label className="check">
           <input type="checkbox" checked={warmup} onChange={(e) => setWarmup(e.target.checked)} />
           Warm-up lap
@@ -566,7 +581,7 @@ export const BenchmarkUI = ({ runner }: { runner: BenchmarkRunner }) => {
             className="primary"
             onClick={() => {
               runner.clearNotice()
-              runner.start({ scenario, durationSec, warmup })
+              runner.start({ scenario, durationSec: BENCHMARK_DURATION_SEC, warmup })
             }}
           >
             Play
@@ -575,7 +590,7 @@ export const BenchmarkUI = ({ runner }: { runner: BenchmarkRunner }) => {
         </div>
         <div className="bench-actions">
           <button
-            title="Every technique at every duration, with multi-draw on and off. Each run is saved to the history automatically; Esc cancels."
+            title="Every technique, with multi-draw on and off. Each run is saved to the history automatically; Esc cancels."
             onClick={() => {
               runner.clearNotice()
               runner.startMega(warmup)

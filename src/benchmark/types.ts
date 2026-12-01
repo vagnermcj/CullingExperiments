@@ -24,6 +24,22 @@ export interface BenchmarkBin {
   selectedCells: number
   residentMB: number
   pendingLoads: number
+  // Streaming detail; missing in runs saved before it was recorded.
+  /** Cells resident at the end of the slice. */
+  residentCells?: number
+  /** Most cells in failure back-off at once during the slice. */
+  failedLoads?: number
+  /** Cells installed during the slice. */
+  installs?: number
+  /** Loads cancelled during the slice (cell no longer selected, or its wanted tier changed). */
+  cancels?: number
+  // GPU time by stage; missing in runs saved before it was recorded, null without timestamp queries.
+  /** GPU time of the render passes (both, with two-pass occlusion culling). */
+  drawMs?: number | null
+  /** GPU time of the depth pyramid build; null unless two-pass occlusion culling ran. */
+  pyramidMs?: number | null
+  /** Draw commands the CPU encoded per frame, over both render passes. */
+  issuedDraws?: number
 }
 
 export type BenchmarkMetric = keyof BenchmarkBin
@@ -48,6 +64,14 @@ export interface BenchmarkSummary {
   avgSelectedCells: number
   peakResidentMB: number
   maxPendingLoads: number
+  // Streaming detail; missing in runs saved before it was recorded.
+  maxFailedLoads?: number
+  totalInstalls?: number
+  totalCancels?: number
+  // GPU time by stage; missing in runs saved before it was recorded.
+  avgDrawGpuMs?: number | null
+  avgPyramidGpuMs?: number | null
+  avgIssuedDraws?: number
 }
 
 export interface SystemInfo {
@@ -57,7 +81,7 @@ export interface SystemInfo {
   pixelRatio: number
   gpuTiming: boolean
   /**
-   * How the draws were submitted: one indirect draw per resident cell, or one multi-draw per slot block.
+   * How the draws were submitted: one indirect draw per selected cell, or one multi-draw per slot block.
    * Missing in runs saved before the shared geometry pages (one indirect draw and four buffers per cell).
    */
   drawSubmission?: 'per-cell' | 'multi-draw'
@@ -92,6 +116,15 @@ export interface FrameSample {
   selectedCells: number
   residentMB: number
   pendingLoads: number
+  residentCells: number
+  failedLoads: number
+  /** Cells installed since the previous frame. */
+  installs: number
+  /** Loads cancelled since the previous frame. */
+  cancels: number
+  drawMs: number | null
+  pyramidMs: number | null
+  issuedDraws: number
 }
 
 export type BenchmarkPhase = 'idle' | 'warmup' | 'settle' | 'running' | 'finished'

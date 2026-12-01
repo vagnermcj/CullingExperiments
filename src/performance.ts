@@ -71,11 +71,17 @@ export class PerformanceMonitor {
     renderMs: number
     gpuMs: number | null
     cullMs: number | null
+    /** GPU time of the render passes (both, with two-pass occlusion culling). */
+    drawMs: number | null
+    /** GPU time of the depth pyramid build; null when two-pass occlusion culling is off. */
+    pyramidMs: number | null
   } = {
     updateMs: 0,
     renderMs: 0,
     gpuMs: null,
     cullMs: null,
+    drawMs: null,
+    pyramidMs: null,
   }
   readonly gpuTiming: boolean
 
@@ -133,6 +139,8 @@ export class PerformanceMonitor {
 
     this.latest.gpuMs = g.gpuMs
     this.latest.cullMs = g.cullMs
+    this.latest.drawMs = g.renderMs
+    this.latest.pyramidMs = g.pyramidMs
     if (g.gpuMs !== null) s.gpuMs = smooth(s.gpuMs, g.gpuMs)
     if (g.cullMs !== null) s.cullGpuMs = smooth(s.cullGpuMs, g.cullMs)
 

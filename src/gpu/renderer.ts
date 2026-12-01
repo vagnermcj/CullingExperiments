@@ -4,7 +4,7 @@ import hizShader from './shaders/hiz.wgsl?raw'
 import hizDebugShader from './shaders/hizDebug.wgsl?raw'
 import overlayShader from './shaders/overlay.wgsl?raw'
 import renderShader from './shaders/render.wgsl?raw'
-import { ARGS_BYTES, CellStore, SLOT_BLOCK } from './cellStore'
+import { ARGS_BYTES, CellStore } from './cellStore'
 import { DepthPyramid } from './depthPyramid'
 import { requestGpuDevice } from './device'
 import { PLANE_COUNT, extractFrustumPlanes } from './frustum'
@@ -42,8 +42,8 @@ export interface GpuFrameStats {
   /** Cells that passed the frustum test and were then rejected by the occlusion test. */
   occludedDraws: number
   /**
-   * Draw commands the CPU encoded this frame, over both render passes. One per resident cell (culled
-   * or not), or one per slot block with multi-draw.
+   * Draw commands the CPU encoded this frame, over both render passes. One per selected cell (culled
+   * or not), or one per slot block that holds a selected cell with multi-draw.
    */
   issuedDraws: number
   /** GPU milliseconds; null without `timestamp-query`. Cull and render add up both passes. */
@@ -527,7 +527,7 @@ export class GpuRenderer {
     encoder.clearBuffer(this.counters)
     this.encodeCull(encoder, PHASE_EARLY, cellCount, 0)
 
-    // 3. Draw every resident cell with an indirect draw; culled ones have instanceCount 0.
+    // 3. Draw every selected cell with an indirect draw; culled ones have instanceCount 0.
     let main = this.beginMainPass(encoder, target, this.depthTexture, true, 2)
     const issued = this.drawCells(main, this.mainBindGroup, multiDraw)
 
@@ -677,8 +677,12 @@ export class GpuRenderer {
   }
 
   /**
-   * Encodes the draws of every resident cell and returns how many draw commands that took. The buffers
-   * are bound once per geometry page; each cell's draw arguments point at its range inside them.
+   * Encodes the draws of the selected cells and returns how many draw commands that took. Resident
+   * cells the HLOD selection does not want are never drawn (the culling shader zeroes them), and the
+   * CPU knows the selection, so they are not submitted at all: with a few thousand selected cells out
+   * of many thousand resident ones, that is most of the draw list, and two-pass occlusion culling
+   * submits the list twice. The buffers are bound once per geometry page; each cell's draw arguments
+   * point at its range inside them.
    */
   private drawCells(
     pass: GPURenderPassEncoder,
@@ -690,23 +694,27 @@ export class GpuRenderer {
     pass.setBindGroup(0, bindGroup)
     let issued = 0
     for (const page of store.pages) {
-      if (page.cells === 0) continue
-      pass.setVertexBuffer(0, page.position)
-      pass.setVertexBuffer(1, page.normal)
-      pass.setVertexBuffer(2, page.color)
-      pass.setIndexBuffer(page.index, 'uint32')
+      let bound = false
       for (const block of page.blocks) {
-        const first = block * SLOT_BLOCK
-        const count = store.blockDraws(block)
+        const count = store.selectedSpan(block)
+        if (count === 0) continue
+        if (!bound) {
+          pass.setVertexBuffer(0, page.position)
+          pass.setVertexBuffer(1, page.normal)
+          pass.setVertexBuffer(2, page.color)
+          pass.setIndexBuffer(page.index, 'uint32')
+          bound = true
+        }
+        const first = store.selectedFirst(block)
         if (multiDraw) {
-          // One command for the whole block: its draw arguments are contiguous, and the empty or culled
-          // slots in it are draws of zero indices or zero instances.
+          // One command for the block's selected range: its draw arguments are contiguous, and the
+          // unselected, empty or culled slots in it are draws of zero indices or zero instances.
           ;(pass as MultiDrawPass).multiDrawIndexedIndirect(store.args, first * ARGS_BYTES, count)
           issued++
           continue
         }
         for (let slot = first; slot < first + count; slot++) {
-          if (!store.isOccupied(slot)) continue
+          if (!store.isSelected(slot)) continue
           pass.drawIndexedIndirect(store.args, slot * ARGS_BYTES)
           issued++
         }

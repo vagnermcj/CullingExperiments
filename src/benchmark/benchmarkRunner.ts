@@ -130,6 +130,9 @@ export class BenchmarkRunner {
   private skipFrames = 0
   private samples: { t: number; sample: FrameSample }[] = []
   private lastNotify = 0
+  /** The model's running install / cancel counts at the previous frame, to turn them into per-frame counts. */
+  private lastInstalled = 0
+  private lastCancelled = 0
   private savedPosition = new THREE.Vector3()
   private savedQuaternion = new THREE.Quaternion()
   private readonly scratchPosition = new THREE.Vector3()
@@ -255,7 +258,16 @@ export class BenchmarkRunner {
       selectedCells: cadStats.selectedCells,
       residentMB: cadStats.residentBytes / 2 / MB,
       pendingLoads: cadStats.pendingLoads,
+      residentCells: cadStats.residentCells,
+      failedLoads: cadStats.failedLoads,
+      installs: cadStats.installedLoads - this.lastInstalled,
+      cancels: cadStats.cancelledLoads - this.lastCancelled,
+      drawMs: perf.latest.drawMs,
+      pyramidMs: perf.latest.pyramidMs,
+      issuedDraws: snapshot.issuedDraws,
     }
+    this.lastInstalled = cadStats.installedLoads
+    this.lastCancelled = cadStats.cancelledLoads
     this.current.live = {
       fps: snapshot.fps,
       frameMs,
@@ -425,6 +437,8 @@ export class BenchmarkRunner {
     const descending = [...ascending].reverse()
     const gpu = samples.map((s) => s.sample.gpuMs).filter((v): v is number => v !== null)
     const cull = samples.map((s) => s.sample.cullMs).filter((v): v is number => v !== null)
+    const draw = samples.map((s) => s.sample.drawMs).filter((v): v is number => v !== null)
+    const pyramid = samples.map((s) => s.sample.pyramidMs).filter((v): v is number => v !== null)
     const total = frameTimes.reduce((a, b) => a + b, 0)
     const col = (pick: (s: FrameSample) => number) => samples.map((s) => pick(s.sample))
 
@@ -448,6 +462,12 @@ export class BenchmarkRunner {
       avgSelectedCells: mean(col((s) => s.selectedCells)),
       peakResidentMB: Math.max(...col((s) => s.residentMB)),
       maxPendingLoads: Math.max(...col((s) => s.pendingLoads)),
+      maxFailedLoads: Math.max(...col((s) => s.failedLoads)),
+      totalInstalls: col((s) => s.installs).reduce((a, b) => a + b, 0),
+      totalCancels: col((s) => s.cancels).reduce((a, b) => a + b, 0),
+      avgDrawGpuMs: draw.length > 0 ? mean(draw) : null,
+      avgPyramidGpuMs: pyramid.length > 0 ? mean(pyramid) : null,
+      avgIssuedDraws: mean(col((s) => s.issuedDraws)),
     }
 
     const technique = scenarioLabel(options.scenario)
@@ -478,11 +498,20 @@ export class BenchmarkRunner {
 
   /** Averages the frames into fixed time slices, so a run is a few KB however long it was or fast it ran. */
   private bin(durationSec: number): BenchmarkBin[] {
-    type Acc = { n: number; gpuN: number; cullN: number; bin: BenchmarkBin }
+    type Acc = {
+      n: number
+      gpuN: number
+      cullN: number
+      drawN: number
+      pyramidN: number
+      bin: BenchmarkBin
+    }
     const accs: Acc[] = Array.from({ length: BIN_COUNT }, () => ({
       n: 0,
       gpuN: 0,
       cullN: 0,
+      drawN: 0,
+      pyramidN: 0,
       bin: {
         frameMs: 0,
         frameMsMax: 0,
@@ -495,6 +524,13 @@ export class BenchmarkRunner {
         selectedCells: 0,
         residentMB: 0,
         pendingLoads: 0,
+        residentCells: 0,
+        failedLoads: 0,
+        installs: 0,
+        cancels: 0,
+        drawMs: 0,
+        pyramidMs: 0,
+        issuedDraws: 0,
       },
     }))
 
@@ -519,13 +555,30 @@ export class BenchmarkRunner {
       b.selectedCells += sample.selectedCells
       b.residentMB = Math.max(b.residentMB, sample.residentMB)
       b.pendingLoads = Math.max(b.pendingLoads, sample.pendingLoads)
+      // Frames arrive in time order, so the last one of the slice wins.
+      b.residentCells = sample.residentCells
+      b.failedLoads = Math.max(b.failedLoads ?? 0, sample.failedLoads)
+      b.installs = (b.installs ?? 0) + sample.installs
+      b.cancels = (b.cancels ?? 0) + sample.cancels
+      if (sample.drawMs !== null) {
+        b.drawMs = (b.drawMs ?? 0) + sample.drawMs
+        acc.drawN++
+      }
+      if (sample.pyramidMs !== null) {
+        b.pyramidMs = (b.pyramidMs ?? 0) + sample.pyramidMs
+        acc.pyramidN++
+      }
+      b.issuedDraws = (b.issuedDraws ?? 0) + sample.issuedDraws
     }
 
     // A bin that caught no frame (a long hitch) repeats the previous one, so charts stay continuous.
     const bins: BenchmarkBin[] = []
-    for (const { n, gpuN, cullN, bin } of accs) {
+    for (const { n, gpuN, cullN, drawN, pyramidN, bin } of accs) {
       if (n === 0) {
-        bins.push(bins.length > 0 ? { ...bins[bins.length - 1] } : { ...bin })
+        // Nothing was counted in it, though: the per-slice counts stay zero.
+        bins.push(
+          bins.length > 0 ? { ...bins[bins.length - 1], installs: 0, cancels: 0 } : { ...bin },
+        )
         continue
       }
       const round = (v: number) => Math.round(v * 100) / 100
@@ -541,6 +594,14 @@ export class BenchmarkRunner {
         selectedCells: Math.round(bin.selectedCells / n),
         residentMB: Math.round(bin.residentMB),
         pendingLoads: bin.pendingLoads,
+        residentCells: bin.residentCells,
+        failedLoads: bin.failedLoads,
+        installs: bin.installs,
+        cancels: bin.cancels,
+        drawMs: drawN > 0 ? round((bin.drawMs ?? 0) / drawN) : null,
+        pyramidMs:
+          pyramidN > 0 ? Math.round(((bin.pyramidMs ?? 0) / pyramidN) * 1000) / 1000 : null,
+        issuedDraws: Math.round((bin.issuedDraws ?? 0) / n),
       })
     }
     return bins

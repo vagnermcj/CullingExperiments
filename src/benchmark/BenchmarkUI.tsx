@@ -11,13 +11,20 @@ const METRICS: { id: BenchmarkMetric; label: string }[] = [
   { id: 'frameMs', label: 'Frame time (ms)' },
   { id: 'gpuMs', label: 'GPU time (ms)' },
   { id: 'cullMs', label: 'GPU culling pass (ms)' },
+  { id: 'drawMs', label: 'GPU render passes (ms)' },
+  { id: 'pyramidMs', label: 'GPU depth pyramid (ms)' },
   { id: 'updateMs', label: 'CPU update (ms)' },
   { id: 'renderMs', label: 'CPU render (ms)' },
   { id: 'triangles', label: 'Triangles' },
   { id: 'drawCalls', label: 'Draw calls' },
+  { id: 'issuedDraws', label: 'Draw commands issued' },
   { id: 'selectedCells', label: 'Selected cells' },
   { id: 'residentMB', label: 'Resident (MB)' },
   { id: 'pendingLoads', label: 'Pending loads' },
+  { id: 'residentCells', label: 'Resident cells' },
+  { id: 'failedLoads', label: 'Failed loads' },
+  { id: 'installs', label: 'Cells installed' },
+  { id: 'cancels', label: 'Loads cancelled' },
 ]
 
 /** Scenarios that old saved runs may still hold, but that can no longer be run. */

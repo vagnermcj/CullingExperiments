@@ -56,6 +56,10 @@ export interface CadStats {
   cellsLod2: number
   pendingLoads: number
   failedLoads: number
+  /** Cells installed since the model was created (a tier swap counts as one). */
+  installedLoads: number
+  /** Loads dropped before finishing since the model was created: the cell stopped being selected, or its wanted tier changed. */
+  cancelledLoads: number
   visitedCells: number
 }
 

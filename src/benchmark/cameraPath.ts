@@ -16,43 +16,88 @@ const FAR_FRACTION = 0.35
 /** Half width of the easing window, in samples (about 3% of the lap on each side), and how often it is applied. */
 const EASE_RADIUS = 32
 const EASE_PASSES = 2
+/** How far ahead on the path the camera looks, as a fraction of the lap's length. */
+const LOOK_AHEAD = 0.03
+/** Distance from the model's side on the side pass, and height above its top on the overflight, in fractions of the longest side. */
+const SIDE_CLEARANCE = 0.1
+const OVERFLIGHT_CLEARANCE = 0.2
 
 /**
- * The flight, in fractions of the model's bounds so it fits any model of this kind: a wide overview,
- * a bow approach, close passes along the deck, a run between the modules, a top-down pass and the
- * far side. Edit the waypoints to change what gets measured.
+ * The flight, in fractions of the model's bounds so it fits any model of this kind. Rather than
+ * circling the model, it goes through it, which is what loads an occlusion test: most of what lies
+ * in the frustum is then hidden behind something nearer. Each waypoint is `at(along, up, across)`:
+ * 0..1 spans the bounds along the longest horizontal side, the height and the other horizontal
+ * side, and values outside 0..1 are outside the model. `lift` and `out` push a point further up or
+ * sideways by a fraction of the longest side, for the legs that must clear the model whatever its
+ * proportions. Edit the waypoints to change what gets measured.
+ *
+ *  1. in over the bow and down the whole length through the upper levels, weaving between modules;
+ *  2. out past the stern, a descending turn, and back down the length through the lower levels;
+ *  3. out through one side, a climbing turn, and straight across the model to the other side;
+ *  4. along that side to the stern, from outside, looking at the model;
+ *  5. a climbing turn behind the stern and a flight over the whole length, looking down;
+ *  6. a descending turn ahead of the bow, back to the start.
+ *
+ * The camera looks where it is going, except at the waypoints that name a `look` point (legs 4 and 5).
  */
 export const createBenchmarkPath = (bounds: THREE.Box3): BenchmarkPath => {
   const size = bounds.getSize(new THREE.Vector3())
-  const c = bounds.getCenter(new THREE.Vector3())
+  const { min } = bounds
   const longest = Math.max(size.x, size.y, size.z)
-  const { min, max } = bounds
-  const at = (fx: number, y: number, z: number) => new THREE.Vector3(min.x + fx * size.x, y, z)
+  // Y is up; the model's length is whichever horizontal side is longer.
+  const lengthIsX = size.x >= size.z
+  const at = (along: number, up: number, across: number, lift = 0, out = 0) => {
+    const sideways = out * longest
+    return new THREE.Vector3(
+      min.x + (lengthIsX ? along * size.x : across * size.x + sideways),
+      min.y + up * size.y + lift * longest,
+      min.z + (lengthIsX ? across * size.z + sideways : along * size.z),
+    )
+  }
+  /** Beside the model, level with its lower half. */
+  const beside = (along: number) => at(along, 0.4, 1, 0, SIDE_CLEARANCE)
+  /** Above the model's centreline. */
+  const above = (along: number) => at(along, 1, 0.5, OVERFLIGHT_CLEARANCE)
 
-  const shots: [THREE.Vector3, THREE.Vector3][] = [
-    [new THREE.Vector3(c.x, c.y + size.y * 0.5 + longest * 0.15, max.z + longest * 0.6), c.clone()],
-    [at(0.1, c.y + longest * 0.08, max.z + longest * 0.35), at(0.3, c.y, c.z)],
-    [at(0.25, c.y + size.y * 0.25, max.z + longest * 0.12), at(0.45, c.y + size.y * 0.1, c.z)],
-    [
-      at(0.45, c.y + size.y * 0.35, c.z + size.z * 0.1),
-      at(0.65, c.y + size.y * 0.2, c.z - size.z * 0.1),
-    ],
-    [at(0.6, max.y + longest * 0.25, c.z + size.z * 0.05), at(0.68, c.y, c.z)],
-    [at(0.95, c.y + size.y * 0.3, max.z + longest * 0.2), at(0.7, c.y + size.y * 0.1, c.z)],
-    [
-      at(0.75, c.y + size.y * 0.2, min.z - longest * 0.15),
-      new THREE.Vector3(c.x, c.y + size.y * 0.1, c.z),
-    ],
-    [at(0.3, c.y + size.y * 0.4, min.z - longest * 0.2), at(0.5, c.y + size.y * 0.1, c.z)],
+  const shots: { position: THREE.Vector3; look?: THREE.Vector3 }[] = [
+    // 1. Bow to stern, upper levels.
+    { position: at(-0.35, 0.75, 0.5) },
+    { position: at(0.05, 0.62, 0.45) },
+    { position: at(0.3, 0.55, 0.62) },
+    { position: at(0.55, 0.5, 0.38) },
+    { position: at(0.8, 0.55, 0.58) },
+    // 2. Turn behind the stern, then stern to bow, lower levels.
+    { position: at(1.12, 0.42, 0.75) },
+    { position: at(1.15, 0.22, 0.4) },
+    { position: at(0.85, 0.2, 0.42) },
+    { position: at(0.55, 0.15, 0.58) },
+    { position: at(0.3, 0.25, 0.45) },
+    // 3. Out through one side, around, and across the model.
+    { position: at(0.08, 0.32, -0.35) },
+    { position: at(0.2, 0.75, -0.6) },
+    { position: at(0.3, 0.45, 0.5) },
+    // 4. Along the other side to the stern, looking at the model a little ahead.
+    { position: beside(0.4), look: at(0.5, 0.4, 0.5) },
+    { position: beside(0.7), look: at(0.8, 0.4, 0.5) },
+    { position: beside(0.95), look: at(0.95, 0.45, 0.5) },
+    // 5. Up behind the stern, then over the whole length looking down and a little ahead.
+    { position: at(1.2, 1, 0.8, OVERFLIGHT_CLEARANCE * 0.6) },
+    { position: above(1), look: at(0.85, 0.4, 0.5) },
+    { position: above(0.5), look: at(0.38, 0.4, 0.5) },
+    { position: above(0.05), look: at(-0.05, 0.4, 0.5) },
+    // 6. Down ahead of the bow, turning back towards it.
+    { position: at(-0.45, 1.1, 0.15) },
   ]
+  const count = shots.length
 
   const positions = new THREE.CatmullRomCurve3(
-    shots.map(([p]) => p),
+    shots.map((s) => s.position),
     true,
     'centripetal',
   )
-  const targets = new THREE.CatmullRomCurve3(
-    shots.map(([, t]) => t),
+  // Where there is no look point the weight below is 0, so the stand-in is only blended through.
+  const looks = new THREE.CatmullRomCurve3(
+    shots.map((s) => s.look ?? s.position),
     true,
     'centripetal',
   )
@@ -101,13 +146,24 @@ export const createBenchmarkPath = (bounds: THREE.Box3): BenchmarkPath => {
     return (low + (u - time[low]) / (time[high] - time[low])) / PACE_SAMPLES
   }
 
+  const look = new THREE.Vector3()
+
   return {
     sample(t, position, target) {
-      // Both curves are read at the same curve parameter, so the look-at target stays in step with the
-      // camera (each waypoint is reached with its own target) instead of drifting along its own length.
-      const k = positions.getUtoTmapping(arcFraction(t - Math.floor(t)), 0)
+      // By default the camera looks where it is going: at the point of the path a little further
+      // along. Being a fixed length ahead, the view turns at the pace the camera moves.
+      const arc = arcFraction(t - Math.floor(t))
+      const k = positions.getUtoTmapping(arc, 0)
       positions.getPoint(k, position)
-      targets.getPoint(k, target)
+      positions.getPointAt((arc + LOOK_AHEAD) % 1, target)
+
+      // Near a waypoint with a look point the view eases over to it and back.
+      const index = Math.floor(k * count) % count
+      const from = shots[index].look ? 1 : 0
+      const to = shots[(index + 1) % count].look ? 1 : 0
+      if (from + to === 0) return
+      const weight = from + (to - from) * THREE.MathUtils.smoothstep(k * count - index, 0, 1)
+      target.lerp(looks.getPoint(k, look), weight)
     },
   }
 }

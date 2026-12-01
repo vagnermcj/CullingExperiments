@@ -20,14 +20,15 @@ The **CAD** folder in the controls panel sets the triangle budget, the minimum s
 
 ## GPU-driven frustum culling (`src/gpu/`)
 
-The CPU still chooses _what to load_ (the HLOD selection above, which has no frustum test, so it also selects cells outside the view). Every frame the GPU then decides _which of the selected cells are drawn_: the CPU records one indirect draw per resident cell and never reads a visibility result back.
+The CPU still chooses _what to load_ (the HLOD selection above, which has no frustum test, so it also selects cells outside the view). Every frame the GPU then decides _which of the selected cells are drawn_: the CPU records one indirect draw per selected cell and never reads a visibility result back. Resident cells that are not selected are not submitted at all: the CPU already knows they cannot be drawn.
 
 ```
 CPU   camera -> cad.update() (selection flags) -> frustum planes -> uniforms
 GPU   1. clear the counters
       2. cull.wgsl compute: one thread per cell slot writes instanceCount = 0 or 1 into the cell's draw arguments
       3. render pass: per geometry page, bind its buffers once, then drawIndexedIndirect(args, slot * 20) for every
-         resident cell in it (instanceCount 0 draws nothing), or one multiDrawIndexedIndirect per slot block
+         selected cell in it (instanceCount 0 draws nothing), or one multiDrawIndexedIndirect over the
+         selected range of each slot block
       4. optional minimap pass: same arguments, seen from above, with the culling frustum outlined
       5. counters and timestamps are copied to a staging ring and read back a frame or two later
 ```
@@ -35,16 +36,16 @@ GPU   1. clear the counters
 - **Files:** `renderer.ts` (device, pipelines, the frame above), `cellStore.ts` (slots and the buffers below), `frustum.ts` (plane extraction), `shaders/cull.wgsl`, `shaders/render.wgsl`, `shaders/overlay.wgsl`.
 - **Per-slot buffers:** `boxes` (min/max of the cell's own geometry, 2 x `vec4f`), `selected` (`u32`, written by the CPU each frame), `args` (5 x `u32` in `drawIndexedIndirect` layout; the CPU writes `indexCount`, the compute shader writes `instanceCount`), plus 4 atomic `counters` (selected, visible, visible triangles).
 - **Geometry pages:** cells do not own buffers. `cellStore.ts` packs them into shared pages (three vertex buffers and one index buffer, about 64 MB together), each cell being a range reached through the `firstIndex` / `baseVertex` of its draw arguments. Slots are handed to pages in blocks of 256, so the draw arguments of a block are contiguous and belong to one page.
-- **Multi-draw indirect (optional):** when the device has Chromium's experimental `chromium-experimental-multi-draw-indirect` feature (needs the "Unsafe WebGPU Support" flag), each slot block is submitted with a single `multiDrawIndexedIndirect`, so the CPU encodes a few dozen commands instead of one per resident cell. The **Culling** folder has the toggle, and saved benchmark runs record which path was used.
+- **Multi-draw indirect (optional):** when the device has Chromium's experimental `chromium-experimental-multi-draw-indirect` feature (needs the "Unsafe WebGPU Support" flag), the selected range of each slot block is submitted with a single `multiDrawIndexedIndirect`, so the CPU encodes a few dozen commands instead of one per selected cell. The **Culling** folder has the toggle, and saved benchmark runs record which path was used.
 - **The test:** `frustum.ts` extracts the six planes from the view-projection matrix (Gribb and Hartmann; WebGPU depth range is 0..1, so the near plane is row 2). `cull.wgsl` tests the box by centre and extent: it is outside when, for some plane, `dot(n, centre) + d + dot(abs(n), extent) < 0`.
 - **Scenarios:** `cullingConfig.mode` turns the frustum test on for `frustum` and `frustum+occlusion`. Because the selection is the same either way, the image is identical with and without culling; only the cost changes.
 - **Where occlusion goes:** `cull.wgsl` has a reserved flag bit (`FLAG_OCCLUSION`) and a marked spot after the frustum test. The main pass already renders to a `depth32float` texture with `TEXTURE_BINDING` usage and without MSAA, so a depth pyramid can be built from it.
 - **Debugging:** the **Culling** folder has _freeze culling frustum_: culling keeps using the frustum of the moment you ticked it while the camera moves, so you can fly out and see what was cut. With the minimap on, you see the cut from above: it is drawn with the same culling results, so cells outside the yellow outline (the culling frustum) disappear. The **Culling** folder shows whether the frustum test is on; the technique itself is picked in the Benchmark panel, and `No technique` leaves culling off. The **Main view** folder shows draws visible/issued, the percentage culled and the GPU time of the culling pass.
-- **Not done yet:** without the experimental multi-draw feature one draw per resident cell is still encoded on the CPU, the draw list is not compacted (culled cells stay in it as empty draws), and the test is flat over the resident cells rather than hierarchical.
+- **Not done yet:** without the experimental multi-draw feature one draw per selected cell is still encoded on the CPU, the draw list is not compacted (culled cells stay in it as empty draws, in both passes of the two-pass occlusion culling), and the test is flat over the resident cells rather than hierarchical.
 
 ## Benchmark (`src/benchmark/`)
 
-A game-style benchmark: pick a technique and a duration in the **Benchmark** panel (top right) and press **Play**. The camera then flies a fixed closed loop around and through the model (`cameraPath.ts`, edit its waypoints to change what is measured), slowing down as it nears the model and flying slowest inside it, while the panel shows live numbers; **Esc** cancels and puts the camera back.
+A game-style benchmark: pick a technique and a duration in the **Benchmark** panel (top right) and press **Play**. The camera then flies a fixed closed loop through the model, looking where it is going (down its length through the upper levels, back through the lower ones and across it), then passes along one side and flies over the top looking down (`cameraPath.ts`, edit its waypoints to change what is measured), slowing down as it nears the model and flying slowest inside it, while the panel shows live numbers; **Esc** cancels and puts the camera back.
 
 - **Phases:** an optional warm-up lap (the same loop at 3x speed, so the recorded lap measures rendering rather than streaming), a short wait until the loads settle, then the recorded lap. The path is driven by time, so every run sees the same poses.
 - **Results:** average FPS, 1% / 0.1% lows, frame-time percentiles, GPU time, CPU update/render time, triangles, draw calls, selected cells and resident memory, plus a chart of any of them over the run (including the GPU time of the culling pass). **Save** keeps the run (name it first), **Discard** throws it away.

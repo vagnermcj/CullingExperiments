@@ -1,6 +1,6 @@
 import type { CellSink, DecodedCell } from '../cad/types'
 
-export const MAX_SLOTS = 16384
+export const MAX_SLOTS = 32768
 /** drawIndexedIndirect arguments: indexCount, instanceCount, firstIndex, baseVertex, firstInstance. */
 export const ARGS_U32 = 5
 export const ARGS_BYTES = ARGS_U32 * 4
@@ -134,6 +134,9 @@ export class CellStore implements CellSink {
   private readonly blockUsed = new Uint16Array(BLOCK_COUNT)
   private readonly blockFree: number[][] = Array.from({ length: BLOCK_COUNT }, () => [])
   private readonly selectedCpu = new Uint32Array(MAX_SLOTS)
+  /** Per block: the first selected slot (offset inside the block) and the span up to the last one; span 0 when none. */
+  private readonly blockSelectedFirst = new Uint16Array(BLOCK_COUNT)
+  private readonly blockSelectedSpan = new Uint16Array(BLOCK_COUNT)
   private dirty = false
   /** Slots up to the last assigned block. */
   private slotLimit = 0
@@ -194,13 +197,23 @@ export class CellStore implements CellSink {
     return this.pageList
   }
 
-  /** Slots of the block that have ever been handed out: the draws a multi-draw over the block needs. */
-  blockDraws(block: number): number {
-    return this.blockHigh[block]
+  /**
+   * The slots of the block that hold the selected cells, as of the last `flush`: the first one and how
+   * many slots there are up to the last one (0 when the block has none). Only selected cells can be
+   * drawn, so this is all a render pass has to submit; the slots in between that are not selected are
+   * draws of zero instances.
+   */
+  selectedFirst(block: number): number {
+    return block * SLOT_BLOCK + this.blockSelectedFirst[block]
   }
 
-  isOccupied(slot: number): boolean {
-    return !!this.slots[slot]
+  selectedSpan(block: number): number {
+    return this.blockSelectedSpan[block]
+  }
+
+  /** Whether the HLOD selection wants the cell in the slot, as of the last `setSelected`. */
+  isSelected(slot: number): boolean {
+    return this.selectedCpu[slot] !== 0
   }
 
   addCell(cell: DecodedCell): number {
@@ -283,9 +296,20 @@ export class CellStore implements CellSink {
     this.dirty = true
   }
 
-  /** Sends the selection flags to the GPU; call once per frame before culling. */
+  /** Sends the selection flags to the GPU and refreshes the selected ranges; call once per frame before culling. */
   flush(): void {
     if (!this.dirty) return
+    const { selectedCpu } = this
+    for (let block = 0; block * SLOT_BLOCK < this.slotLimit; block++) {
+      const base = block * SLOT_BLOCK
+      const high = this.blockPage[block] ? this.blockHigh[block] : 0
+      let first = 0
+      while (first < high && selectedCpu[base + first] === 0) first++
+      let last = high - 1
+      while (last > first && selectedCpu[base + last] === 0) last--
+      this.blockSelectedFirst[block] = first < high ? first : 0
+      this.blockSelectedSpan[block] = first < high ? last - first + 1 : 0
+    }
     this.device.queue.writeBuffer(
       this.selectedBuffer,
       0,

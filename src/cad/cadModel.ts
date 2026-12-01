@@ -18,6 +18,9 @@ const ABANDON_MS = 2000
 const SWEEP_MS = 250
 const RETRY_BASE_MS = 750
 const RETRY_MAX_MS = 30_000
+/** When the GPU store has no room for a new cell: how many of the oldest cells go at a time, and how often to retry. */
+const STORE_FULL_BATCH = 128
+const STORE_FULL_RETRIES = 8
 const MB = 2 ** 20
 
 const TIER_RANK: Record<GeometryTier, number> = { raw: 0, lod1: 1, lod2: 2 }
@@ -44,6 +47,8 @@ export const createEmptyStats = (): CadStats => ({
   cellsLod2: 0,
   pendingLoads: 0,
   failedLoads: 0,
+  installedLoads: 0,
+  cancelledLoads: 0,
   visitedCells: 0,
 })
 
@@ -394,7 +399,10 @@ export class CadModel {
     if (state.loading === state.wanted) return
     if (state.failures > 0 && performance.now() < state.retryAt) return
     if (this.residentBytes >= this.settings.maxResidentMB * MB) return
-    if (state.loading) this.cancelLoad(state)
+    if (state.loading) {
+      this.cancelLoad(state)
+      this.stats.cancelledLoads++
+    }
 
     const range = this.hierarchy.tierRange(state.index, state.wanted, { offset: 0, size: 0 })
     if (range.size === 0) return
@@ -459,7 +467,13 @@ export class CadModel {
   }
 
   private install(state: CellState, tier: GeometryTier, cell: DecodedCell): void {
-    const slot = this.sink.addCell(cell)
+    // The store runs out of slots or pages long before the byte cap when the cells are small, so a full
+    // store makes room the same way the cap does: the cells not selected for the longest time go.
+    let slot = this.sink.addCell(cell)
+    for (let attempt = 0; slot < 0 && attempt < STORE_FULL_RETRIES; attempt++) {
+      if (this.evictOldest(STORE_FULL_BATCH, state) === 0) break
+      slot = this.sink.addCell(cell)
+    }
     if (slot < 0) throw new Error('GPU cell store is full')
 
     // The old geometry (another tier of the same cell) is released only once the new one is in.
@@ -479,6 +493,7 @@ export class CadModel {
     this.residentBytes += state.bytes
     this.residentTriangles += state.triangles
     this.residentCells++
+    this.stats.installedLoads++
   }
 
   /** Frees the cell's resident geometry, if any. */
@@ -499,16 +514,37 @@ export class CadModel {
   private evictOverCap(frame: number): void {
     const cap = this.settings.maxResidentMB * MB
     if (this.residentBytes <= cap) return
+    for (const state of this.evictionOrder(frame)) {
+      if (this.residentBytes <= cap) break
+      this.evict(state)
+    }
+  }
+
+  /** Drops up to `count` of the cells not selected for the longest time; returns how many went. */
+  private evictOldest(count: number, keep: CellState): number {
+    const candidates = this.evictionOrder(this.frame)
+    let evicted = 0
+    for (const state of candidates) {
+      if (evicted >= count) break
+      if (state === keep) continue
+      this.evict(state)
+      evicted++
+    }
+    return evicted
+  }
+
+  /** Resident cells the current selection does not use, least recently selected first. */
+  private evictionOrder(frame: number): CellState[] {
     const candidates: CellState[] = []
     for (const state of this.states.values())
       if (state.slot >= 0 && state.selectedFrame !== frame) candidates.push(state)
-    candidates.sort((a, b) => a.selectedFrame - b.selectedFrame)
-    for (const state of candidates) {
-      if (this.residentBytes <= cap) break
-      this.release(state)
-      this.failed.delete(state)
-      this.states.delete(state.index)
-    }
+    return candidates.sort((a, b) => a.selectedFrame - b.selectedFrame)
+  }
+
+  private evict(state: CellState): void {
+    this.release(state)
+    this.failed.delete(state)
+    this.states.delete(state.index)
   }
 
   /** In-flight and queued loads for cells the traversal stopped asking for are cancelled. */
@@ -517,7 +553,10 @@ export class CadModel {
     if (now - this.lastSweep < SWEEP_MS) return
     this.lastSweep = now
     for (const state of this.states.values()) {
-      if (state.loading && now - state.selectedAt > ABANDON_MS) this.cancelLoad(state)
+      if (state.loading && now - state.selectedAt > ABANDON_MS) {
+        this.cancelLoad(state)
+        this.stats.cancelledLoads++
+      }
     }
   }
 

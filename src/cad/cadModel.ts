@@ -32,6 +32,8 @@ export const createDefaultSettings = (): CadSettings => ({
   lod1BelowPixels: 80,
   maxResidentMB: 1000,
   frozen: false,
+  cellOverheadTriangles: 2000,
+  descendLoadedOnly: true,
 })
 
 export const createEmptyStats = (): CadStats => ({
@@ -348,7 +350,9 @@ export class CadModel {
     beginFrame(camera)
 
     const selected: CellState[] = []
+    // `used` is what the budget is charged (triangles, or the per-cell floor); `triangles` is the geometry alone.
     let used = 0
+    let triangles = 0
     let visited = 0
     heap.clear()
     heap.push(0, this.screenSize(0, camera, angular, proximity))
@@ -365,22 +369,31 @@ export class CadModel {
       const state = this.getState(index)
       const wanted = this.resolveTier(index, this.tierForSize(size))
       let cost = 0
+      let cellTriangles = 0
       if (state.hasGeometry) {
-        cost = this.satisfies(state, wanted)
+        cellTriangles = this.satisfies(state, wanted)
           ? state.triangles
           : hierarchy.numTriangles(index) * this.tierRatio[wanted]
+        cost = Math.max(cellTriangles, settings.cellOverheadTriangles)
       }
       if (used + cost > settings.triangleBudget) continue
 
       used += cost
+      triangles += cellTriangles
       state.selectedFrame = frame
       state.selectedAt = now
       state.priority = size
       state.wanted = wanted
       selected.push(state)
 
+      // Descent rule: a cell whose own geometry is not resident yet stops the descent. Refinement is
+      // ADD, so nothing below it could draw without a hole above, and going on would select (and
+      // request) the whole subtree at once. Cells with no geometry of their own pass through, and so
+      // do cells whose load keeps failing: one bad chunk must not hide everything below it.
+      const descend =
+        !settings.descendLoadedOnly || !state.hasGeometry || state.slot >= 0 || state.failures > 0
       const first = hierarchy.firstChild[index]
-      if (first >= 0) {
+      if (descend && first >= 0) {
         const mask = hierarchy.childMask(index)
         let k = 0
         for (let slot = 0; slot < 8; slot++) {
@@ -401,7 +414,7 @@ export class CadModel {
     }
     this.selected = selected
     this.stats.visitedCells = visited
-    this.stats.selectedTriangles = used
+    this.stats.selectedTriangles = triangles
 
     this.evictOverCap(frame)
   }

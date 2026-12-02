@@ -73,4 +73,14 @@ export interface CadSettings {
   lod1BelowPixels: number
   maxResidentMB: number
   frozen: boolean
+  /**
+   * The least a cell with geometry costs against the budget, in triangles; 0 charges triangles only.
+   * A cell is a draw call whatever it holds, so without a floor the budget fills up with tiny cells.
+   */
+  cellOverheadTriangles: number
+  /**
+   * The traversal only goes below a cell once the cell's own geometry is resident (at any tier).
+   * Off, it descends into subtrees that cannot draw yet and requests all of them at once.
+   */
+  descendLoadedOnly: boolean
 }

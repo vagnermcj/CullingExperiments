@@ -125,6 +125,14 @@ const CadTab = ({ cadSettings }: Pick<ControlsPanelProps, 'cadSettings'>) => {
       step: 100,
       label: 'resident cap (MB)',
     },
+    cellOverheadTriangles: {
+      value: cadSettings.cellOverheadTriangles,
+      min: 0,
+      max: 20000,
+      step: 100,
+      label: 'cell cost floor (tris)',
+    },
+    descendLoadedOnly: { value: cadSettings.descendLoadedOnly, label: 'descend loaded only' },
     frozen: { value: cadSettings.frozen, label: 'freeze selection' },
   }))
 
@@ -135,6 +143,8 @@ const CadTab = ({ cadSettings }: Pick<ControlsPanelProps, 'cadSettings'>) => {
     cadSettings.lod2BelowPixels = values.lod2BelowPixels
     cadSettings.lod1BelowPixels = values.lod1BelowPixels
     cadSettings.maxResidentMB = values.maxResidentMB
+    cadSettings.cellOverheadTriangles = values.cellOverheadTriangles
+    cadSettings.descendLoadedOnly = values.descendLoadedOnly
     cadSettings.frozen = values.frozen
   }, [values, cadSettings])
 

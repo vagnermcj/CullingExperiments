@@ -35,7 +35,7 @@ const MB = 2 ** 20
 
 // Duration of the recorded lap. The path is fixed, so this sets the camera speed: runs of
 // different durations are not comparable.
-export const BENCHMARK_DURATION_SEC = 60
+export const BENCHMARK_DURATION_SEC = 90
 
 const warmupLapSec = (durationSec: number) => Math.max(MIN_WARMUP_SEC, durationSec / WARMUP_SPEEDUP)
 
